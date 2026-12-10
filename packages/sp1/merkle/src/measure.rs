@@ -17,7 +17,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use merkle_map::record::PublicValues;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sp1_core_executor::SyscallCode;
@@ -27,11 +26,11 @@ use sp1_sdk::{
 };
 
 use crate::{
-    arm::Arm,
+    arm::{Arm, Output},
     point::{Point, RunMode},
     prepare::Sidecar,
     proof::{LoadMonitor, LoadSample, LoadWatch, check_rejections, trace_details},
-    software::{SyscallCounts, take_counts},
+    software::{HostCounts, SyscallCounts, take_counts, take_host_counts},
 };
 
 const VERIFY_SAMPLES: usize = 5;
@@ -40,6 +39,11 @@ pub const RUNS_PATH: &str = "results/runs.jsonl";
 const MAX_PROOF: Duration = Duration::from_secs(4 * 60 * 60);
 /// A high estimate of main trace cells per gas across these guests, for the time limit below.
 const CELLS_PER_GAS: f64 = 100.0;
+/// The SP1 release this build proves with. A test checks it against the lockfile.
+pub const SP1_RELEASE: &str = "6.10.0";
+/// The release of runs recorded before runs recorded theirs: the one this package had pinned since
+/// its first commit.
+const UNRECORDED_SP1: &str = "6.10.0";
 
 /// How long a proof may run: three times the time model for its estimated size, up to the maximum.
 /// The model is `12.7 s + 3.5 s per shard over 2 + 0.133 s per million cells`.
@@ -67,9 +71,13 @@ pub struct Run {
     pub witness_sha256: String,
     pub vkey: String,
     pub env: BTreeMap<String, String>,
+    /// The SP1 release that made the run, or None from before this was recorded.
+    pub sp1: Option<String>,
     pub sidecar: Option<Sidecar>,
     pub native_ms: f64,
     pub counts: Option<SyscallCounts>,
+    /// Hash work with no precompile, counted on the host. Runs before these counts have none.
+    pub host_counts: Option<HostCounts>,
     pub cycles: u64,
     pub gas: Option<u64>,
     pub execute_ms: f64,
@@ -90,6 +98,9 @@ pub struct Run {
     pub limit_s: Option<f64>,
     /// How long the whole measurement took.
     pub wall_s: Option<f64>,
+    /// A proof of an earlier build of the guest, which `current_runs` keeps when asked to.
+    #[serde(skip)]
+    pub earlier_build: bool,
 }
 
 /// How a proof stopped for memory describes itself.
@@ -102,6 +113,19 @@ impl Run {
                 .error
                 .as_deref()
                 .is_some_and(|error| error.starts_with(MEMORY_STOP))
+    }
+
+    /// Whether other processes used more than half the machine's cores during the proof. With less
+    /// than half the machine, a proof can take three times its model, so its time is the load's.
+    pub fn crowded_out(&self) -> bool {
+        let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
+        self.load
+            .and_then(|load| load.other_cpu_cores)
+            .is_some_and(|other| other > cores as f64 / 2.0)
+    }
+
+    pub fn sp1_release(&self) -> &str {
+        self.sp1.as_deref().unwrap_or(UNRECORDED_SP1)
     }
 }
 
@@ -154,27 +178,35 @@ fn syscalls(report: &ExecutionReport) -> SyscallCounts {
         sha_extend: report.syscall_counts[SyscallCode::SHA_EXTEND],
         sha_compress: report.syscall_counts[SyscallCode::SHA_COMPRESS],
         poseidon2: report.syscall_counts[SyscallCode::POSEIDON2],
+        keccak_permute: report.syscall_counts[SyscallCode::KECCAK_PERMUTE],
     }
 }
 
-/// SP1 hashes the public values with SHA-256 inside the guest: three blocks for 152 bytes.
-const PUBLIC_VALUE_BLOCKS: u64 = 3;
+/// SP1 hashes the public values with SHA-256 inside the guest, one block per 64 bytes after
+/// padding: three blocks for the 152 bytes of 32-byte digests, four for 200 and five for 248.
+pub fn public_value_blocks(len: usize) -> u64 {
+    (len as u64 + 8) / 64 + 1
+}
 
-/// Runs a guest's engine on the host, for the output and precompile calls the guest must match.
-pub(crate) fn expected_run(arm: Arm, witness: &[u8]) -> (PublicValues, SyscallCounts) {
+/// Runs a guest's engine on the host, for the output and precompile calls the guest must match,
+/// and the hash work the executor cannot count.
+pub(crate) fn expected_run(arm: Arm, witness: &[u8]) -> (Output, SyscallCounts, HostCounts) {
     take_counts();
+    take_host_counts();
     let expected = arm.native(witness);
     let mut counts = take_counts();
-    counts.sha_extend += PUBLIC_VALUE_BLOCKS;
-    counts.sha_compress += PUBLIC_VALUE_BLOCKS;
-    (expected, counts)
+    let host_counts = take_host_counts();
+    let blocks = public_value_blocks(expected.as_bytes().len());
+    counts.sha_extend += blocks;
+    counts.sha_compress += blocks;
+    (expected, counts, host_counts)
 }
 
 /// A guest run has to exit cleanly and match the host's output and precompile calls.
 pub(crate) fn check_execution(
     report: &ExecutionReport,
     public_values: &SP1PublicValues,
-    expected: &PublicValues,
+    expected: &Output,
     counts: SyscallCounts,
 ) -> Result<()> {
     ensure!(report.exit_code == 0, "exit code {}", report.exit_code);
@@ -270,6 +302,7 @@ pub async fn child(point_path: &Path, output: &Path) -> Result<()> {
         point: Some(point.clone()),
         elf_sha256: sha256_hex(&point.arm.elf()),
         env: recorded_env(),
+        sp1: Some(SP1_RELEASE.to_string()),
         ..Default::default()
     }));
     let result = measure(&point, output, &shared).await;
@@ -359,7 +392,7 @@ async fn measure(point: &Point, output: &Path, shared: &Arc<Mutex<Run>>) -> Resu
 
     // The host runs the same engine first, which gives the expected output and precompile calls.
     let started = Instant::now();
-    let (expected, counts) = expected_run(arm, witness);
+    let (expected, counts, host_counts) = expected_run(arm, witness);
     let native_ms = started.elapsed().as_secs_f64() * 1e3;
 
     let mut stdin = SP1Stdin::new();
@@ -380,9 +413,11 @@ async fn measure(point: &Point, output: &Path, shared: &Arc<Mutex<Run>>) -> Resu
         elf_sha256: sha256_hex(&elf),
         witness_sha256: sha256_hex(witness),
         env: recorded_env(),
+        sp1: Some(SP1_RELEASE.to_string()),
         sidecar: Some(sidecar),
         native_ms,
         counts: Some(counts),
+        host_counts: Some(host_counts),
         cycles: report.total_instruction_count(),
         gas: report.gas(),
         execute_ms,
@@ -555,6 +590,7 @@ pub fn run_point(point: &Point) -> Result<Run> {
             status: "failed".to_string(),
             elf_sha256: sha256_hex(&point.arm.elf()),
             env: recorded_env(),
+            sp1: Some(SP1_RELEASE.to_string()),
             ..Default::default()
         },
     };
@@ -614,16 +650,19 @@ fn recorded(point: &Point) -> Result<Option<Run>> {
     for line in text.lines() {
         let run: Run = serde_json::from_str(line)?;
         // A failed run is tried again. A proof stopped for time or memory is a result until a longer
-        // limit of that kind applies. A run of another build or witness, or a proof under other
-        // settings, says nothing about this one.
+        // limit of that kind applies, unless other processes crowded out a proof stopped for time.
+        // A run of another build or witness, or a proof under other settings, says nothing about
+        // this one.
         let done = match run.status.as_str() {
             "ok" => true,
             "stopped" if run.stopped_for_memory() => run
                 .peak_footprint_bytes
                 .is_some_and(|peak| peak > footprint_limit()),
-            "stopped" => run
-                .limit_s
-                .is_some_and(|limit| limit >= proof_limit(run.gas, point.mode).as_secs_f64()),
+            "stopped" => {
+                run.limit_s
+                    .is_some_and(|limit| limit >= proof_limit(run.gas, point.mode).as_secs_f64())
+                    && !run.crowded_out()
+            }
             _ => false,
         };
         if done
@@ -639,20 +678,64 @@ fn recorded(point: &Point) -> Result<Option<Run>> {
 }
 
 /// The latest run of each point under each prover setting, leaving out older builds of the guests.
-pub fn current_runs() -> Result<Vec<Run>> {
+///
+/// With `earlier_builds`, the latest proof of an earlier build is kept where the current build has
+/// none, but only if the current build's execution of the same point is its twin: the same witness,
+/// instructions, gas, opcode counts and precompile calls. Such a proof is marked `earlier_build`.
+/// Failed attempts are left out, and so are proofs by another SP1 release, which no twin can show.
+pub fn current_runs(earlier_builds: bool) -> Result<Vec<Run>> {
     let text = fs::read_to_string(RUNS_PATH)?;
     let mut elves = HashMap::new();
     let mut runs: Vec<Run> = Vec::new();
+    let mut earlier: Vec<Run> = Vec::new();
     for line in text.lines() {
         let run: Run = serde_json::from_str(line)?;
         let Some(point) = &run.point else { continue };
         let arm = point.arm;
         let current = elves.entry(arm).or_insert_with(|| sha256_hex(&arm.elf()));
-        if run.elf_sha256 == *current {
-            runs.retain(|earlier| earlier.run_id != run.run_id || earlier.env != run.env);
-            runs.push(run);
+        let latest = if run.elf_sha256 == *current {
+            &mut runs
+        } else if earlier_builds
+            && point.mode != RunMode::Execute
+            && run.status != "failed"
+            && run.sp1_release() == SP1_RELEASE
+        {
+            &mut earlier
+        } else {
+            continue;
+        };
+        latest.retain(|other| other.run_id != run.run_id || other.env != run.env);
+        latest.push(run);
+    }
+    let mut kept = Vec::new();
+    for mut run in earlier {
+        if runs
+            .iter()
+            .any(|current| current.run_id == run.run_id && current.env == run.env)
+        {
+            continue;
+        }
+        let Some(point) = &run.point else { continue };
+        let twin_id = Point {
+            mode: RunMode::Execute,
+            ..point.clone()
+        }
+        .run_id();
+        let is_twin = |twin: &Run| {
+            twin.run_id == twin_id
+                && twin.status == "ok"
+                && twin.witness_sha256 == run.witness_sha256
+                && twin.cycles == run.cycles
+                && twin.gas == run.gas
+                && twin.opcodes == run.opcodes
+                && twin.counts == run.counts
+        };
+        if runs.iter().any(is_twin) {
+            run.earlier_build = true;
+            kept.push(run);
         }
     }
+    runs.extend(kept);
     Ok(runs)
 }
 
@@ -674,4 +757,19 @@ fn wait_with_rss(pid: i32) -> Result<(ExitStatus, u64)> {
     }
     // On macOS `ru_maxrss` is in bytes.
     Ok((ExitStatus::from_raw(status), usage.ru_maxrss as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SP1_RELEASE;
+
+    #[test]
+    fn runs_record_the_locked_sp1_release() {
+        let lock = include_str!("../Cargo.lock");
+        let locked = format!("name = \"sp1-sdk\"\nversion = \"{SP1_RELEASE}\"\n");
+        assert!(
+            lock.contains(&locked),
+            "update SP1_RELEASE to the locked sp1-sdk"
+        );
+    }
 }

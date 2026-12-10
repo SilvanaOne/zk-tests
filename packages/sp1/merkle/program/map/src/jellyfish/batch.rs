@@ -192,12 +192,12 @@ impl<'a, H: JmtHasher, I: Iterator<Item = &'a [u8]>> Walk<'a, H, I> {
 }
 
 pub fn run<H: JmtHasher>(bytes: &[u8]) -> PublicValues {
-    let witness = Witness::parse(bytes);
+    let witness = Witness::<Digest>::parse(bytes);
     let header = witness.header;
     let version = state_version(TREE_JMT, H::ID);
     let mut output = PublicValues::start(header, version, H::export(&header.old_root));
 
-    let mut batch_hash = batch_seed(version, header.records);
+    let mut batch_hash = batch_seed::<Digest>(version, header.records);
     let mut ops = Vec::with_capacity(header.records as usize);
     for (sequence, record) in witness.records().enumerate() {
         let key = H::bytes(record.key);
@@ -230,7 +230,7 @@ pub fn run<H: JmtHasher>(bytes: &[u8]) -> PublicValues {
 
     let mut walk = Walk::<H, _> {
         tags: tags[..tag_bytes].iter(),
-        digests: digests(digest_bytes).iter(),
+        digests: digests::<Digest>(digest_bytes).iter(),
         olds: witness.olds(),
         value_size: header.value_size as usize,
         payload: Vec::with_capacity(header.value_size as usize),

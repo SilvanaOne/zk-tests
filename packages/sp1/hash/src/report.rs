@@ -26,11 +26,13 @@ const BUSY_CORES: f64 = 1.0;
 const SWAP_GROWTH_BYTES: u64 = 100 << 20;
 /// Prove time is only ranked with at least this many warm proofs.
 const MIN_RANKED_SAMPLES: usize = 3;
-/// What loading one 32-byte child costs. Both children of a node are fresh input in these runs,
-/// while a node in a real tree has one already in memory. From SP1's cost table, each of the 4
-/// words costs 542 for its global memory init and finalize (30 + 30 + 2 x 241) and 502 for its
-/// first read (20 + 2 x 241).
-const FRESH_CHILD_AREA: f64 = 4.0 * (542.0 + 502.0);
+/// What loading one child of a node costs: 4,176 for a 32-byte child, 6,264 for 48 bytes and 8,352
+/// for 64. Both children of a node are fresh input in these runs, while a node in a real tree has
+/// one already in memory. From SP1's cost table, each 8-byte word costs 542 for its global memory
+/// init and finalize (30 + 30 + 2 x 241) and 502 for its first read (20 + 2 x 241).
+fn fresh_child_area(node_size: usize) -> f64 {
+    (node_size / 2 / 8) as f64 * (542.0 + 502.0)
+}
 
 /// Environment settings that change proving behaviour. Nothing else is recorded, since other
 /// variables could hold keys.
@@ -223,6 +225,21 @@ struct ReportFile<'a> {
     report: &'a Report,
     proof_rows: Vec<ProofRow>,
     slopes: Vec<Slope>,
+    node_comparison: Vec<NodeComparison>,
+}
+
+/// A node variant at its own node size. Digests of 48 and 64 bytes make 96- and 128-byte nodes, so
+/// comparing hashes means comparing each at its own size.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeComparison {
+    pub variant: Variant,
+    pub node_size: usize,
+    /// The guest's own main trace area per hash, fitted across counts, minus loading the child a
+    /// real path already has in memory. Needs core proofs at 2 or more counts.
+    pub real_node_area: Option<f64>,
+    /// SP1's gas estimate per hash at the largest count, net of the baseline at the same size. It
+    /// leaves out loading the input, which a larger node pays more of.
+    pub net_gas: Option<f64>,
 }
 
 impl Report {
@@ -305,6 +322,7 @@ impl Report {
         let file = ReportFile {
             report: self,
             slopes: slopes(&rows),
+            node_comparison: self.node_comparison(&rows),
             proof_rows: rows,
         };
         fs::write(path, serde_json::to_vec_pretty(&file)?)
@@ -488,7 +506,9 @@ impl Report {
         }
         println!(
             "\nGuest execution. Net means per hash, minus baseline. Instructions exclude precompile \
-             rows. Gas is SP1's pricing estimate, not proving cost.\n{table}"
+             rows. Gas is SP1's pricing estimate, not proving cost. BLAKE3 has no precompile, so its \
+             whole cost is instructions. Keccak-256, SHA3-384 and SHA3-512 all use KECCAK_PERMUTE, \
+             whose calls a proof defers to separate precompile shards.\n{table}"
         );
     }
 
@@ -560,10 +580,99 @@ impl Report {
                 }
             }
         }
+        self.print_node_comparison(rows);
         if rows.iter().any(|row| row.warm_samples < MIN_RANKED_SAMPLES) {
             println!(
                 "\nProve time is not ranked below {MIN_RANKED_SAMPLES} warm proofs: use --runs 4 or more."
             );
+        }
+    }
+
+    /// Every node variant that ran, at its own node size.
+    fn node_comparison(&self, rows: &[ProofRow]) -> Vec<NodeComparison> {
+        let node_sizes: BTreeSet<_> = Variant::ALL
+            .into_iter()
+            .filter_map(Variant::node_size)
+            .collect();
+        let mut nodes = Vec::new();
+        for size in node_sizes {
+            let real_node = area_ranking(rows, Tier::Node, size)
+                .and_then(|area| area.real_node)
+                .unwrap_or_default();
+            let gas = self.gas_ranking(Tier::Node, size).unwrap_or_default();
+            let value = |entries: &[RankEntry], variant| {
+                entries
+                    .iter()
+                    .find(|entry| entry.variant == variant)
+                    .map(|entry| entry.value)
+            };
+            for variant in Variant::ALL {
+                let ran = self
+                    .execution
+                    .iter()
+                    .any(|result| result.variant == variant && result.data_size == size);
+                if variant.node_size() == Some(size) && ran {
+                    nodes.push(NodeComparison {
+                        variant,
+                        node_size: size,
+                        real_node_area: value(&real_node, variant),
+                        net_gas: value(&gas, variant),
+                    });
+                }
+            }
+        }
+        nodes
+    }
+
+    /// Ranks node variants across node sizes, which only the estimated real tree node supports, or
+    /// failing that, net gas.
+    fn print_node_comparison(&self, rows: &[ProofRow]) {
+        let nodes = self.node_comparison(rows);
+        let sizes: BTreeSet<_> = nodes.iter().map(|node| node.node_size).collect();
+        if sizes.len() < 2 {
+            return;
+        }
+        let entries = |value: fn(&NodeComparison) -> Option<f64>| -> Vec<RankEntry> {
+            nodes
+                .iter()
+                .filter_map(|node| {
+                    Some(RankEntry {
+                        variant: node.variant,
+                        value: value(node)?,
+                        flags: Vec::new(),
+                    })
+                })
+                .collect()
+        };
+        let area = entries(|node| node.real_node_area);
+        let (line, ranked_count) = if area.len() == nodes.len() {
+            let count = area.len();
+            let line = ranked(
+                "Estimated real tree node, each variant at its own node size. Compare hashes with \
+                 different digest sizes on this one",
+                area,
+                0,
+            );
+            (line, count)
+        } else {
+            let gas = entries(|node| node.net_gas);
+            let count = gas.len();
+            let line = ranked(
+                "SP1 gas estimate per hash, each variant at its own node size, net of the baseline \
+                 at that size. It leaves out loading the input, which a larger node pays more of. \
+                 Core proofs at 2 or more counts give the estimated real tree node instead",
+                gas,
+                1,
+            );
+            (line, count)
+        };
+        let sizes: Vec<_> = sizes.iter().map(usize::to_string).collect();
+        println!(
+            "\nRanking: node tier across node sizes ({} bytes)\n{line}",
+            sizes.join(", ")
+        );
+        if ranked_count < nodes.len() {
+            println!("  Node variants without a baseline at their size are left out.");
         }
     }
 
@@ -647,7 +756,7 @@ fn area_ranking(rows: &[ProofRow], tier: Tier, size: usize) -> Option<AreaRankin
             real_node: Some(
                 slopes
                     .iter()
-                    .map(|(variant, slope)| entry(*variant, slope - FRESH_CHILD_AREA))
+                    .map(|(variant, slope)| entry(*variant, slope - fresh_child_area(size)))
                     .collect(),
             ),
         });
@@ -1098,7 +1207,62 @@ mod tests {
         assert!((area.net[0].value - 100.0).abs() < 1e-9);
         // The estimate uses the guest's own 200 per hash, not the baseline's 100.
         let real_node = area.real_node.unwrap();
-        assert!((real_node[0].value - (200.0 - FRESH_CHILD_AREA)).abs() < 1e-9);
+        assert!((real_node[0].value - (200.0 - fresh_child_area(64))).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_fresh_child_costs_its_words() {
+        assert_eq!(fresh_child_area(64), 4_176.0);
+        assert_eq!(fresh_child_area(96), 6_264.0);
+        assert_eq!(fresh_child_area(128), 8_352.0);
+    }
+
+    #[test]
+    fn node_variants_compare_at_their_own_node_sizes() {
+        let at = |size, proof: ProofResult| ProofResult {
+            data_size: size,
+            ..proof
+        };
+        let report = Report {
+            meta: test_meta(),
+            native: Vec::new(),
+            execution: [(Variant::Keccak256Node, 64), (Variant::Sha3_384Node, 96)]
+                .into_iter()
+                .map(|(variant, data_size)| ExecutionResult {
+                    variant,
+                    data_size,
+                    count: 200,
+                    cycles: 1,
+                    gas: None,
+                    syscalls: SyscallCounts::default(),
+                    opcodes: BTreeMap::new(),
+                })
+                .collect(),
+            proofs: vec![
+                proof(Variant::Baseline, 100, 10_000, &[1.0]),
+                proof(Variant::Baseline, 200, 20_000, &[1.0]),
+                proof(Variant::Keccak256Node, 100, 31_000, &[1.0]),
+                proof(Variant::Keccak256Node, 200, 51_000, &[1.0]),
+                at(96, proof(Variant::Baseline, 100, 10_000, &[1.0])),
+                at(96, proof(Variant::Baseline, 200, 20_000, &[1.0])),
+                at(96, proof(Variant::Sha3_384Node, 100, 41_000, &[1.0])),
+                at(96, proof(Variant::Sha3_384Node, 200, 71_000, &[1.0])),
+            ],
+        };
+        let nodes = report.node_comparison(&report.proof_rows());
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(
+            (nodes[0].variant, nodes[0].node_size),
+            (Variant::Keccak256Node, 64)
+        );
+        assert_eq!(
+            (nodes[1].variant, nodes[1].node_size),
+            (Variant::Sha3_384Node, 96)
+        );
+        // Each takes off the fresh child of its own size.
+        let area = |index: usize| nodes[index].real_node_area.unwrap();
+        assert!((area(0) - (200.0 - fresh_child_area(64))).abs() < 1e-9);
+        assert!((area(1) - (300.0 - fresh_child_area(96))).abs() < 1e-9);
     }
 
     #[test]

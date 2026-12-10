@@ -4,7 +4,7 @@
 use borsh::BorshDeserialize;
 
 use crate::{
-    hash::{Digest, ImmHasher},
+    hash::ImmHasher,
     imm::{provable::ProvableIndexedMerkleMap, types::RecordWitness},
     record::{
         FLAG_SEQUENTIAL, PublicValues, Record, STOP_AFTER_DECODE, STOP_AFTER_DERIVE, TREE_IMM,
@@ -14,7 +14,7 @@ use crate::{
 
 /// A record's key: a hash of its preimage, or for an append-only set, its sequence number.
 #[inline(always)]
-pub fn derive_key<H: ImmHasher>(flags: u32, record: &Record) -> Digest {
+pub fn derive_key<H: ImmHasher>(flags: u32, record: &Record) -> H::Digest {
     if flags & FLAG_SEQUENTIAL != 0 {
         H::encode_sequence(u64::from_le_bytes(record.key.try_into().unwrap()))
     } else {
@@ -22,8 +22,8 @@ pub fn derive_key<H: ImmHasher>(flags: u32, record: &Record) -> Digest {
     }
 }
 
-pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
-    let witness = Witness::parse(bytes);
+pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues<H::Digest> {
+    let witness = Witness::<H::Digest>::parse(bytes);
     let header = witness.header;
     assert!((1..=63).contains(&header.height), "bad height");
     let depth = header.height as usize - 1;
@@ -43,7 +43,7 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
         ..PublicValues::start(header, version, H::export(&header.old_root))
     };
 
-    let mut batch_hash = batch_seed(version, header.records);
+    let mut batch_hash = batch_seed::<H::Digest>(version, header.records);
     let mut derived = Vec::with_capacity(header.records as usize);
     for record in witness.records() {
         let key = derive_key::<H>(header.flags, &record);
@@ -57,7 +57,7 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
     }
 
     let mut reader = witness.engine;
-    let proofs = Vec::<RecordWitness>::deserialize(&mut reader).expect("bad witness");
+    let proofs = Vec::<RecordWitness<H::Digest>>::deserialize(&mut reader).expect("bad witness");
     assert!(
         reader.len() < 8 && reader.iter().all(|byte| *byte == 0),
         "trailing witness"

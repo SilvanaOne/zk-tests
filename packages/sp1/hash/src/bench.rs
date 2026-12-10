@@ -66,11 +66,17 @@ fn print_skipped_variants(config: &Config) {
             .variants
             .iter()
             .filter(|variant| !variant.runs_at(*size))
-            .map(|variant| variant.name())
+            .filter_map(|variant| {
+                Some(format!(
+                    "{} (runs at {} bytes)",
+                    variant.name(),
+                    variant.node_size()?
+                ))
+            })
             .collect();
         if !skipped.is_empty() {
             println!(
-                "Skipping {} at {size} bytes: node variants only run at 64 bytes.",
+                "Skipping at {size} bytes: {}. A node variant only runs at its own node size.",
                 skipped.join(", ")
             );
         }

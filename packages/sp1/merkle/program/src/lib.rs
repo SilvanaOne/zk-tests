@@ -2,12 +2,15 @@
 //! around each engine.
 
 use merkle_map::{
-    hash::{PermBackend, PermState, ShaBackend},
+    hash::{Blake3Backend, KeccakBackend, PermBackend, PermState, PodDigest, ShaBackend},
     record::PublicValues,
 };
 use sp1_zkvm::{
     io,
-    syscalls::{Poseidon2State, syscall_poseidon2, syscall_sha256_compress, syscall_sha256_extend},
+    syscalls::{
+        Poseidon2State, syscall_keccak_permute, syscall_poseidon2, syscall_sha256_compress,
+        syscall_sha256_extend,
+    },
 };
 
 /// The SP1 precompiles.
@@ -45,8 +48,18 @@ impl PermBackend for Zk {
 
 /// Reads the witness, runs an engine and commits its public values.
 #[inline(always)]
-pub fn run(engine: fn(&[u8]) -> PublicValues) {
+pub fn run<D: PodDigest>(engine: fn(&[u8]) -> PublicValues<D>) {
     let witness = io::read_vec();
     let output = engine(&witness);
     io::commit_slice(output.as_bytes());
 }
+
+impl KeccakBackend for Zk {
+    #[inline(always)]
+    fn keccak_f1600(state: &mut [u64; 25]) {
+        syscall_keccak_permute(state);
+    }
+}
+
+/// BLAKE3 has no precompile, so a guest only runs its compressions.
+impl Blake3Backend for Zk {}

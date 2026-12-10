@@ -225,8 +225,8 @@ fn proof_end(bytes: &[u8], mut offset: usize, stats: &mut FrameStats) -> usize {
     offset
 }
 
-/// Writes the witness of a stock arm.
-pub fn stock_witness<H: Hasher, S: SimpleHasher>(
+/// Writes the witness of a stock arm. Jellyfish digests are 32 bytes.
+pub fn stock_witness<H: Hasher<Digest = Digest>, S: SimpleHasher>(
     point: &Point,
     state: &State<S>,
 ) -> Result<(Vec<u8>, Sidecar)> {
@@ -234,7 +234,7 @@ pub fn stock_witness<H: Hasher, S: SimpleHasher>(
 }
 
 /// The same for chosen records.
-pub fn stock_witness_of<H: Hasher, S: SimpleHasher>(
+pub fn stock_witness_of<H: Hasher<Digest = Digest>, S: SimpleHasher>(
     point: &Point,
     state: &State<S>,
     records: &[Rec],
@@ -307,7 +307,7 @@ pub fn stock_witness_of<H: Hasher, S: SimpleHasher>(
     sidecar.witness_ms = proof_ms;
     sidecar.distinct_keys = collapsed.writes.len() as u64;
     sidecar.frames = Some(stats);
-    sidecar.expected_new_root = Some(new_root.0);
+    sidecar.expected_new_root = Some(new_root.0.to_vec());
     Ok((witness, sidecar))
 }
 
@@ -522,7 +522,7 @@ pub fn batch_witness_of<H: Hasher + JmtHasher, S: SimpleHasher>(
     sidecar.apply_ms = apply_ms;
     sidecar.witness_ms = witness_ms;
     sidecar.distinct_keys = collapsed.writes.len() as u64;
-    sidecar.expected_new_root = Some(new_root.0);
+    sidecar.expected_new_root = Some(new_root.0.to_vec());
     sidecar.tags = Some(tags.len() as u64);
     sidecar.digests = Some(digests.len() as u64);
     Ok((witness, sidecar))

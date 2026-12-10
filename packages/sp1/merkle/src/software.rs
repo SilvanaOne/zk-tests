@@ -1,33 +1,57 @@
-//! The hash backends on the host: hardware SHA-256 and SP1's Poseidon2 permutation, counting the
-//! precompile calls a guest would make for the same work.
+//! The hash backends on the host, counting the precompile calls a guest would make for the same
+//! work: SHA-256 blocks through the `sha2` crate (with the ARMv8 SHA-2 instructions on Apple
+//! Silicon), SP1's Poseidon2 permutation, and Keccak-f[1600] through the `keccak` crate (with the
+//! ARMv8 SHA-3 instructions). BLAKE3 has no precompile, so its compressions are counted apart.
 
 use std::{
     cell::{Cell, UnsafeCell},
     sync::LazyLock,
 };
 
-use merkle_map::hash::{PermBackend, PermState, ShaBackend};
+use merkle_map::hash::{Blake3Backend, KeccakBackend, PermBackend, PermState, ShaBackend};
 use serde::{Deserialize, Serialize};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_symmetric::Permutation;
 use sp1_primitives::{SP1Field, SP1Perm, poseidon2_init};
 
-/// Invocation counts of the hash precompiles.
+/// Invocation counts of the hash precompiles. A count missing from an earlier result is zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyscallCounts {
     pub sha_extend: u64,
     pub sha_compress: u64,
     pub poseidon2: u64,
+    pub keccak_permute: u64,
 }
 
+/// Hash work with no precompile, counted on the host only: the executor cannot check it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostCounts {
+    pub blake3_compress: u64,
+}
+
+const NO_CALLS: SyscallCounts = SyscallCounts {
+    sha_extend: 0,
+    sha_compress: 0,
+    poseidon2: 0,
+    keccak_permute: 0,
+};
+
 thread_local! {
-    static COUNTS: Cell<SyscallCounts> = const { Cell::new(SyscallCounts { sha_extend: 0, sha_compress: 0, poseidon2: 0 }) };
+    static COUNTS: Cell<SyscallCounts> = const { Cell::new(NO_CALLS) };
+    static HOST_COUNTS: Cell<HostCounts> = const { Cell::new(HostCounts { blake3_compress: 0 }) };
     static SCHEDULE: UnsafeCell<[u64; 64]> = const { UnsafeCell::new([0; 64]) };
 }
 
 /// Returns the calls counted on this thread since the last call.
 pub fn take_counts() -> SyscallCounts {
     COUNTS.take()
+}
+
+/// Returns the host-only counts on this thread since the last call.
+pub fn take_host_counts() -> HostCounts {
+    HOST_COUNTS.take()
 }
 
 fn count(update: impl FnOnce(&mut SyscallCounts)) {
@@ -37,6 +61,9 @@ fn count(update: impl FnOnce(&mut SyscallCounts)) {
 }
 
 static PERMUTATION: LazyLock<SP1Perm> = LazyLock::new(poseidon2_init);
+
+/// The Keccak backend, chosen once: the ARMv8 SHA-3 instructions when the CPU has them.
+static KECCAK: LazyLock<keccak::Keccak> = LazyLock::new(keccak::Keccak::new);
 
 /// The host backend.
 pub struct Native;
@@ -80,6 +107,21 @@ impl PermBackend for Native {
         PERMUTATION.permute_mut(&mut elements);
         state.0 = elements.map(|element| element.as_canonical_u32());
         count(|counts| counts.poseidon2 += 1);
+    }
+}
+
+impl KeccakBackend for Native {
+    fn keccak_f1600(state: &mut [u64; 25]) {
+        KECCAK.with_f1600(|f1600| f1600(state));
+        count(|counts| counts.keccak_permute += 1);
+    }
+}
+
+impl Blake3Backend for Native {
+    fn note_compression() {
+        let mut counts = HOST_COUNTS.get();
+        counts.blake3_compress += 1;
+        HOST_COUNTS.set(counts);
     }
 }
 

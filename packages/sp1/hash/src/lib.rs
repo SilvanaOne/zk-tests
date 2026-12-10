@@ -1,4 +1,5 @@
-//! Compares SHA-256, Keccak-256 and Poseidon2 for Merkle maps proven inside SP1.
+//! Compares SHA-256, Keccak-256, SHA3-384, SHA3-512, BLAKE3 and Poseidon2 for Merkle maps proven
+//! inside SP1.
 
 pub mod bench;
 pub mod cli;

@@ -2,6 +2,7 @@
 //!
 //! `execute` runs every point without proving, which is enough for gas, instructions, hash calls and
 //! witness sizes. The other rounds prove the points that decide something, cheapest first.
+//! `hashes-quick` and `hashes` compare the hashes in the indexed map's batch engine.
 
 use crate::{
     arm::Arm,
@@ -21,6 +22,20 @@ const BATCH_ARMS: [Arm; 4] = [
     ImmBatchPoseidon2,
     JmtBatchSha256,
     JmtBatchPoseidon2,
+];
+
+/// The indexed map's batch engine with each hash, cheapest first, after the no-hash baselines at
+/// each digest width.
+const HASH_ARMS: [Arm; 9] = [
+    ImmBatchBaseline,
+    ImmBatchBaseline48,
+    ImmBatchBaseline64,
+    ImmBatchPoseidon2,
+    ImmBatchSha256,
+    ImmBatchBlake3,
+    ImmBatchKeccak256,
+    ImmBatchSha3_384,
+    ImmBatchSha3_512,
 ];
 
 fn point(arm: Arm, workload: Workload, k: u32, mode: RunMode) -> Point {
@@ -163,7 +178,7 @@ fn deep() -> Vec<Point> {
     points
 }
 
-/// Real proofs at the smallest batch, cheapest first, for every arm but the two slowest.
+/// Real proofs at the smallest batch, cheapest first, for the original arms but the two slowest.
 fn r1() -> Vec<Point> {
     // Today's flow: one insert per proof at today's height.
     let mut points = vec![Point {
@@ -271,6 +286,32 @@ fn compressed() -> Vec<Point> {
     .collect()
 }
 
+/// Each hash executed at three batch sizes, and proved at the smallest.
+fn hashes_quick() -> Vec<Point> {
+    let mut points = Vec::new();
+    for arm in HASH_ARMS {
+        for k in [100, 1_000, 10_000] {
+            points.extend(both_ops(arm, k, Execute));
+        }
+    }
+    for arm in HASH_ARMS {
+        points.extend(both_ops(arm, 100, Core));
+    }
+    points
+}
+
+/// The same, then proofs of a thousand records, and compressed proofs of a hundred.
+fn hashes() -> Vec<Point> {
+    let mut points = hashes_quick();
+    for arm in HASH_ARMS {
+        points.extend(both_ops(arm, 1_000, Core));
+    }
+    for arm in HASH_ARMS {
+        points.push(point(arm, Insert, 100, Compressed));
+    }
+    points
+}
+
 pub fn round(name: &str) -> Option<Vec<Point>> {
     Some(match name {
         "execute" => execute(),
@@ -284,6 +325,8 @@ pub fn round(name: &str) -> Option<Vec<Point>> {
         "r4" => r4(),
         "r5" => r5(),
         "compressed" => compressed(),
+        "hashes-quick" => hashes_quick(),
+        "hashes" => hashes(),
         _ => return None,
     })
 }

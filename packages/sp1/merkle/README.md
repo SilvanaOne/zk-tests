@@ -1,9 +1,11 @@
 # Merkle maps in SP1: adding and changing many records
 
 Measures what it costs to prove a batch of records going into a real Merkle map inside SP1 6.10: an
-indexed Merkle map and a Jellyfish tree, each with SHA-256 and Poseidon2. Where `../hash` measures
-single hash calls, this measures whole state transitions: reading the witness, deriving keys and
-values, verifying the old state, computing the new root and committing the result.
+indexed Merkle map and a Jellyfish tree, each with SHA-256 and Poseidon2. The indexed map's batch
+engine also runs Keccak-256, SHA3-384, SHA3-512 and BLAKE3, and a no-hash baseline at each digest
+width. Where `../hash` measures single hash calls, this measures whole state transitions: reading
+the witness, deriving keys and values, verifying the old state, computing the new root and
+committing the result.
 
 ## Requirements
 
@@ -23,6 +25,9 @@ cargo run --release -- one --arm imm_batch_poseidon2 --workload insert -k 100 --
 cargo run --release -- run execute
 cargo run --release -- run r1
 
+# Every hash in the indexed map's batch engine, against the no-hash baselines
+cargo run --release -- run hashes-quick
+
 # Tables from the recorded runs
 cargo run --release -- report
 
@@ -37,20 +42,23 @@ instructions and hash calls, and checks the guest against the host.
 |---|---|---|
 | `execute` | Every arm, batch size and option, without proofs | Twenty minutes |
 | `deep` | Jellyfish arms but the Poseidon2 sponge, on 10 million records, without proofs. The state takes about 15 GB | Ten minutes |
-| `r1` | Core proofs at 100 records, all arms but the two through the `sha2` crate, plus one insert through it at height 16 | Half an hour |
+| `r1` | Core proofs at 100 records, the original arms but the two through the `sha2` crate, plus one insert through it at height 16 | Half an hour |
 | `r1s` | The same for the two arms through the `sha2` crate | Twenty minutes |
-| `r2a` | Core proofs at 1,000 records, batch arms and chained Poseidon2 | An hour |
+| `r2a` | Core proofs at 1,000 records, the four original batch arms and chained Poseidon2 | An hour |
 | `r2b` | Core proofs at 1,000 records, stock arms but the Poseidon2 sponge, with only updates through `sha2`, and chained SHA-256 | About three hours |
 | `r3` | Core proofs at 10,000 records, Poseidon2 batch arms and chained Poseidon2 updates | Two hours |
 | `r3s` | Core proofs at 10,000 records, batch SHA-256 arms and chained Poseidon2 inserts | About four and a half hours |
 | `r4` | Mixed batches and sequential keys | An hour |
 | `r5` | Poseidon2 batch arms with a SHA-256 batch commitment | Ten minutes |
 | `compressed` | Compressed proofs at a range of shard counts | One to two hours |
+| `hashes-quick` | The indexed map's batch engine with each hash and each no-hash baseline: inserts and updates executed at 100, 1,000 and 10,000 records, and core proofs at 100 | ⟨measure⟩ |
+| `hashes` | `hashes-quick`, then core proofs at 1,000 records and compressed proofs of 100 inserts | ⟨measure⟩ |
 
-A proof is stopped when it takes three times what a time model predicts, up to four hours, or, on macOS,
-when it needs more than 1.75 times the machine's memory. A stopped run counts as a result until a longer
-limit of that kind applies. A failed run is tried again. So is any run whose guest has changed, or a
-proof made under other prover settings.
+A proof is stopped when it takes three times what a time model predicts, up to four hours, or, on
+macOS, when it needs more than 1.75 times the machine's memory. A stopped run counts as a result
+until a longer limit of that kind applies. A proof stopped for time while other processes used more
+than half the cores is tried again, since the load alone can stretch a proof that far. A failed run
+is tried again. So is any run whose guest has changed, or a proof made under other prover settings.
 
 ## Memory
 
@@ -76,7 +84,9 @@ settings is another row, so `run` proves it again.
 
 ## Maps and witnesses
 
-Each arm is one guest.
+Each arm is one guest. The last seven compare hashes in the indexed map's batch engine. The
+`execute`, `hashes-quick` and `hashes` rounds measure them, and the other rounds cover the 11
+original arms above them.
 
 | Arm | Map | Witness | Hash path |
 |---|---|---|---|
@@ -91,14 +101,39 @@ Each arm is one guest.
 | `jmt_stock_poseidon2_node` | Jellyfish | `jmt` update proofs, Borsh | Field-native Poseidon2 nodes |
 | `jmt_batch_sha256` | Jellyfish | One deduplicated witness, flat | Raw SHA-256 calls |
 | `jmt_batch_poseidon2` | Jellyfish | One deduplicated witness, flat | Field-native Poseidon2 |
+| `imm_batch_keccak256` | Indexed | One deduplicated witness, flat | Keccak-256, raw Keccak-f calls |
+| `imm_batch_sha3_384` | Indexed | One deduplicated witness, flat | SHA3-384 with 48-byte digests, raw Keccak-f calls |
+| `imm_batch_sha3_512` | Indexed | One deduplicated witness, flat | SHA3-512 with 64-byte digests, raw Keccak-f calls |
+| `imm_batch_blake3` | Indexed | One deduplicated witness, flat | BLAKE3 as plain RISC-V: SP1 has no BLAKE3 precompile |
+| `imm_batch_baseline` | Indexed | One deduplicated witness, flat | No hash, 32-byte digests |
+| `imm_batch_baseline48` | Indexed | One deduplicated witness, flat | No hash, 48-byte digests |
+| `imm_batch_baseline64` | Indexed | One deduplicated witness, flat | No hash, 64-byte digests |
 
 Roots are the same across a map's SHA-256 arms, and the same across its Poseidon2 node arms. The
 indexed map's SHA-256 roots also match the crate it was adapted from, and the Jellyfish batch arms
 reproduce `jmt`'s roots.
 
+Keccak-256 is Ethereum's hash today, and SHA3-384 is where Ethereum plans to go
+([post](https://x.com/VitalikButerin/status/2130830849767829834)). SHA3-384 keeps its full 48-byte
+digest here, and SHA3-512 its 64 bytes, so their nodes are 96 and 128 bytes. All three are FIPS 202
+sponges on SP1's single Keccak-f[1600] precompile, and differ only in rate, padding and digest size.
+BLAKE3 is the hash ZisK uses: a node is one compression of its two children, which is standard BLAKE3
+of 64 bytes. The Poseidon2 arms use SP1's own permutation, KoalaBear with width 16, and the node
+compression SP1 commits with, `Trunc8(P(left || right))`.
+
+The no-hash baselines run the same batch engine with each hash replaced by a cheap mix of lanes, at
+each digest width. They prove nothing about the state. Their keys still sort as randomly as hashed
+keys do, so a batch walks as much of the tree. A baseline measures what a batch costs besides
+hashing, plus its own mix, two to four instructions per lane for each tree operation. So subtracting
+one leaves a hash's cost less that mix. The mix is the same for every hash of a width, and small
+next to a SHA-256, Keccak-f or BLAKE3 call, but not next to a Poseidon2 call, whose net cost comes
+out low.
+
 The maps are generic through three traits in `program/map/src/hash.rs`. A byte-stream trait would
 lose the cheap paths, because a raw SHA-256 node shares one message schedule, and a Poseidon2 node is
-one permutation of 16 field elements. So the traits work at the level of tree operations.
+one permutation of 16 field elements. So the traits work at the level of tree operations. The indexed
+map is also generic over its digest width, 32, 48 or 64 bytes. Two more traits, `KeccakBackend` and
+`Blake3Backend`, let the same hash code call the precompile in a guest and count calls on the host.
 
 The indexed map is adapted from `crates/indexed-merkle-map` in
 [SilvanaOne/silvana](https://github.com/SilvanaOne/silvana) (Apache-2.0). The module notice in
@@ -121,13 +156,16 @@ The defaults are an 84-byte key preimage and a 24-byte payload (a `u128` amount 
 These are assumptions, as are the proportions in `mixed`. Change them with `--key-size` and
 `--value-size`.
 
-Every guest commits the same 152 bytes: the versions, the settings the witness chose (flags, record
-sizes and any measurement stop point), the tree height and lengths where the map has them, the old
-and new roots, and a commitment to the batch's records in order. A verifier has to require a zero stop
-point and pin the height, flags and sizes it expects: a guest can only commit them.
+Every guest commits 56 bytes and three digests, so 152 bytes with 32-byte digests, 200 with 48 and
+248 with 64: the versions, the settings the witness chose (flags, record sizes and any measurement
+stop point), the tree height and lengths where the map has them, the old and new roots, and a
+commitment to the batch's records in order. SP1 hashes them with SHA-256 inside the guest, in 3, 4
+or 5 blocks. A verifier has to require a zero stop point and pin the height, flags and sizes it
+expects: a guest can only commit them.
 
 The batch commitment uses the map's own hash. With `--external-batch-hash`, Poseidon2 arms instead
-commit the same SHA-256 chain as the SHA-256 arms, which anyone can recompute from the records.
+commit the same SHA-256 chain as the SHA-256 arms, which anyone can recompute from the records. The
+other hashes can already be recomputed outside the proof, so the option changes nothing for them.
 
 ## What is checked
 
@@ -143,10 +181,17 @@ verified, and verification must reject changed public values and another program
   sub-batches on the indexed map and consecutive batches on both
 - the Jellyfish batch arms and `jmt` against an independent definition of the tree
 - tampered witnesses, which every engine must reject, on the host and in the guests
+- Keccak-256, SHA3-384, SHA3-512 and BLAKE3 against the `sha3` and `blake3` crates, around every rate
+  and chunk boundary and for every tree operation, and the calls each operation makes
+- the baselines' mixing: every argument and bit changes the output, and no path reaches the empty
+  digest
+- the witnesses and public values of the 11 original arms, pinned so a change to shared code cannot
+  change them unnoticed
 
-`cargo test --release -- --ignored` runs only the tests of the real prover, which takes about eleven minutes: the
-guests that call raw SHA-256 must prove and verify, and a non-canonical Poseidon2 element must not
-give a proof that verifies. Execution alone cannot show either.
+`cargo test --release -- --ignored` runs only the tests of the real prover, which takes about twelve
+minutes: the guests that call raw SHA-256 or Keccak-f, BLAKE3 and a 64-byte baseline must prove and
+verify, and a non-canonical Poseidon2 element must not give a proof that verifies. Execution alone
+cannot show either.
 
 ## Reading the results
 
@@ -154,7 +199,9 @@ give a proof that verifies. Execution alone cannot show either.
 |---|---|
 | gas/rec | SP1's gas estimate per record, deterministic |
 | instr/rec | RISC-V instructions per record, deterministic. Precompile rows are extra |
-| sha c/rec, p2/rec | SHA-256 compressions and Poseidon2 permutations per record, deterministic |
+| dw | Digest width in bytes: 32, or 48 for SHA3-384 and 64 for SHA3-512 and their baselines |
+| sha c/rec, p2/rec, kp/rec | SHA-256 compressions, Poseidon2 permutations and Keccak-f permutations per record, deterministic and checked against the executor |
+| b3/rec | BLAKE3 compressions per record, counted on the host only, since BLAKE3 has no precompile |
 | wit B/rec | Witness bytes per record. Each 8-byte word costs about 1,044 trace cells |
 | native ms | The same engine on the host, for the whole batch, including all checks |
 | prove s | Wall clock of the proof, on a machine that may be busy |
@@ -170,6 +217,15 @@ Compare across arms and hashes on cells. Gas compares runs within one arm: cells
 differences are noise on a busy machine. Every proof has a fixed floor of about 13 s for core and 45 s
 for compressed, so per-record times mean little until a batch is well above it.
 
+Three tables follow the runs: where each proof's cells go, by kind of chip, then two more. **Net of
+the no-hash baseline** takes the baseline of the same digest width at the same point from each hash
+arm, which leaves what the hash adds: gas, instructions and cells per record, gas and cells per hash
+call, and shards and prove time for the whole batch. BLAKE3 and the baselines have no hash chip, so
+the chips table shows BLAKE3's work in the instruction and memory chips, and only these net cells
+compare it with the others. **Outside the prover** shows the indexed map's batch arms on the host,
+from execute runs: building the state, applying the batch without proofs, writing the witness, and
+running the guest's engine natively and in the executor.
+
 The stop points give the cost of each phase by difference. On chained, stock and Jellyfish batch arms,
 `stop=derive` is after deriving keys and the batch commitment, and `stop=decode` is after that and
 decoding the witness. On `imm_batch_*` the order differs: `stop=decode` comes first and has done almost
@@ -184,6 +240,14 @@ compare a small state at heights 16, 21 and 26 to see the height alone.
 Delete `data/witness` after changing the code that builds records or witnesses, because witnesses are
 reused by name. A recorded run only counts for the same guest, witness and prover settings.
 
+A change to shared map code changes every guest, so it makes all earlier proofs stale. `report
+--earlier-builds` lists an earlier proof again, marked `earlier build`, when the current guest
+executed the same point with the same witness and exactly the same instructions, gas, opcode counts
+and hash calls. Proving cost follows from these, so such a proof need not be redone to be compared.
+That only holds within one SP1 release, which the twin check cannot see, so runs record their
+release and only proofs by the current one are listed, never failed attempts. Runs from before
+releases were recorded count as SP1 6.10.0, which this package has pinned from the start.
+
 ## A trap in SP1 6.10
 
 SP1's prover only includes memory that a CPU load or store touched, or that is in the program's image.
@@ -191,7 +255,8 @@ A precompile's own reads and writes do not count. So a message schedule on stack
 with words 16 to 63 left for `sha256_extend` to write, executes normally with exact counts and then gives
 a proof that fails verification with `global cumulative sum is not zero`. The guests that call raw SHA-256
 build every schedule in one static, which is in the image and costs nothing per block. Zeroing a schedule per block
-also works, but costs 48 more stores.
+also works, but costs 48 more stores. The Keccak guests start every hash from a state the CPU has
+zeroed, so all 25 lanes are stored before the first permutation reads them.
 
 ## Limits
 
@@ -202,5 +267,10 @@ also works, but costs 48 more stores.
 - Deletes are not implemented. The Poseidon2 node path would need a node tag or a feed-forward before
   it could safely support them.
 - `append` prices sequential keys. It does not enforce them: a verifier checks the records it commits to.
+- Keccak-256, SHA3-384, SHA3-512, BLAKE3 and the baselines run only in the indexed map's batch
+  engine. `jmt` fixes its hashes at 32 bytes, so the Jellyfish tree cannot carry the full SHA3-384 or
+  SHA3-512 digests.
+- The baselines prove nothing about the state: anyone can forge a path through their mix.
+- ⟨measure⟩
 - Reads without writes, real contract execution, and Groth16 or PLONK wrapping are not measured.
 - macOS uses SP1's portable executor, so times are not comparable with x86-64 Linux.

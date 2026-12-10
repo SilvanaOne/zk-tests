@@ -8,7 +8,7 @@
 //! Engine region, for each sub-batch: a block header, the touched leaves, then the siblings.
 
 use crate::{
-    hash::{Digest, ImmHasher},
+    hash::{Digest, ImmHasher, PodDigest},
     imm::{chained::derive_key, types::Leaf},
     record::{
         OP_INSERT, OP_UPDATE, PublicValues, STOP_AFTER_DECODE, STOP_AFTER_DERIVE, TREE_IMM,
@@ -16,12 +16,12 @@ use crate::{
     },
 };
 
-/// A leaf the batch reads or changes, as it was before the batch.
+/// A leaf the batch reads or changes, as it was before the batch. 8 bytes, then three digests.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TouchedLeaf {
+pub struct TouchedLeaf<D = Digest> {
     pub index: u64,
-    pub leaf: Leaf,
+    pub leaf: Leaf<D>,
 }
 
 /// The counts at the start of each sub-batch's engine region.
@@ -34,10 +34,10 @@ pub struct BlockHeader {
 }
 
 /// One entry per leaf, so every change to a leaf lands in one place, whichever record made it.
-struct Entry<'a> {
-    leaf: Leaf,
+struct Entry<'a, D> {
+    leaf: Leaf<D>,
     /// The leaf's hash before the batch. `EMPTY` for a new leaf.
-    old_hash: Digest,
+    old_hash: D,
     dirty: bool,
     /// Where the current payload sits in the arena, once an update has changed it.
     payload: Option<usize>,
@@ -45,20 +45,20 @@ struct Entry<'a> {
     inserted: Option<&'a [u8]>,
 }
 
-struct Walk<'a, H> {
+struct Walk<'a, H: ImmHasher> {
     n_old: u64,
     n_new: u64,
-    touched: &'a [TouchedLeaf],
-    entries: &'a [Entry<'a>],
+    touched: &'a [TouchedLeaf<H::Digest>],
+    entries: &'a [Entry<'a, H::Digest>],
     arena: &'a [u8],
     value_size: usize,
-    siblings: core::slice::Iter<'a, Digest>,
+    siblings: core::slice::Iter<'a, H::Digest>,
     _hasher: core::marker::PhantomData<H>,
 }
 
 impl<H: ImmHasher> Walk<'_, H> {
     /// A leaf's new hash. Its value is hashed once here, whatever number of updates changed it.
-    fn new_leaf_hash(&self, entry: &Entry) -> Digest {
+    fn new_leaf_hash(&self, entry: &Entry<H::Digest>) -> H::Digest {
         match entry.payload {
             Some(offset) => {
                 let value = H::bytes(&self.arena[offset..offset + self.value_size]);
@@ -69,7 +69,13 @@ impl<H: ImmHasher> Walk<'_, H> {
     }
 
     /// Returns the subtree's old hash, new hash, and whether the batch changed it.
-    fn walk(&mut self, level: u32, index: u64, lo: usize, hi: usize) -> (Digest, Digest, bool) {
+    fn walk(
+        &mut self,
+        level: u32,
+        index: u64,
+        lo: usize,
+        hi: usize,
+    ) -> (H::Digest, H::Digest, bool) {
         let start = index << level;
         let end = start + (1u64 << level);
         if lo == hi && start < self.n_old && (end <= self.n_old || self.n_new == self.n_old) {
@@ -114,8 +120,8 @@ fn split_header<T: Copy>(bytes: &[u8]) -> (T, &[u8]) {
     (unsafe { head.as_ptr().cast::<T>().read() }, rest)
 }
 
-pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
-    let witness = Witness::parse(bytes);
+pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues<H::Digest> {
+    let witness = Witness::<H::Digest>::parse(bytes);
     let header = witness.header;
     assert!((1..=63).contains(&header.height), "bad height");
     let depth = header.height - 1;
@@ -137,7 +143,7 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
     };
 
     let value_size = header.value_size as usize;
-    let mut batch_hash = batch_seed(version, header.records);
+    let mut batch_hash = batch_seed::<H::Digest>(version, header.records);
     let mut records = witness.records();
     let mut olds = witness.olds();
     let mut engine = witness.engine;
@@ -148,10 +154,10 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
     for _ in 0..header.sub_batches {
         let (block, rest) = split_header::<BlockHeader>(engine);
         let touched_bytes = (block.touched as usize)
-            .checked_mul(size_of::<TouchedLeaf>())
+            .checked_mul(size_of::<TouchedLeaf<H::Digest>>())
             .expect("too many touched leaves");
         let sibling_bytes = (block.siblings as usize)
-            .checked_mul(size_of::<Digest>())
+            .checked_mul(size_of::<H::Digest>())
             .expect("too many siblings");
         let (touched, rest) = rest.split_at(touched_bytes);
         let (sibling_bytes, rest) = rest.split_at(sibling_bytes);
@@ -161,9 +167,9 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
             "unaligned leaves"
         );
         // SAFETY: the region is aligned and exactly this long, and any bytes are valid here.
-        let touched: &[TouchedLeaf] =
+        let touched: &[TouchedLeaf<H::Digest>] =
             unsafe { core::slice::from_raw_parts(touched.as_ptr().cast(), block.touched as usize) };
-        let siblings = digests(sibling_bytes);
+        let siblings = digests::<H::Digest>(sibling_bytes);
         assert!(
             touched.windows(2).all(|pair| pair[0].index < pair[1].index)
                 && touched.last().is_none_or(|leaf| leaf.index < length),
@@ -174,7 +180,8 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
         }
 
         // Old hashes are taken before anything changes.
-        let mut entries: Vec<Entry> = Vec::with_capacity(touched.len() + block.records as usize);
+        let mut entries: Vec<Entry<H::Digest>> =
+            Vec::with_capacity(touched.len() + block.records as usize);
         for leaf in touched {
             entries.push(Entry {
                 leaf: leaf.leaf,
@@ -202,7 +209,8 @@ pub fn run<H: ImmHasher>(bytes: &[u8]) -> PublicValues {
                     let low = &mut entries[record.hint];
                     assert!(
                         low.leaf.key < key
-                            && (low.leaf.next_key == Digest::ZERO || key < low.leaf.next_key),
+                            && (low.leaf.next_key == <H::Digest as PodDigest>::ZERO
+                                || key < low.leaf.next_key),
                         "wrong low leaf"
                     );
                     let next_key = low.leaf.next_key;

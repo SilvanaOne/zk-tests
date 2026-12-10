@@ -36,12 +36,14 @@ impl Mode {
     }
 }
 
-/// Measures SHA-256, Keccak-256 and Poseidon2 natively and inside SP1: x hashes of x random data
-/// sets, proved and verified. The prover comes from SP1_PROVER (cpu by default, or mock).
+/// Measures SHA-256, Keccak-256, SHA3-384, SHA3-512, BLAKE3 and Poseidon2 natively and inside SP1:
+/// x hashes of x random data sets, proved and verified. The prover comes from SP1_PROVER (cpu by
+/// default, or mock).
 #[derive(Debug, Parser)]
 #[command(name = "hash-bench", version)]
 pub struct Args {
-    /// Bytes per data set, comma separated. Accepts K and M suffixes.
+    /// Bytes per data set, comma separated. Accepts K and M suffixes. Node variants only run at
+    /// their node size: 64 bytes, or 96 for sha3_384_node and 128 for sha3_512_node.
     #[arg(short = 's', long = "data-size", value_delimiter = ',', default_value = "64", value_parser = parse_size)]
     pub data_sizes: Vec<usize>,
 

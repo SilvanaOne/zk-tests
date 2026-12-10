@@ -46,8 +46,8 @@ pub struct Block {
     pub witness_bytes: u64,
     pub old_len: u64,
     pub new_len: u64,
-    pub old_root: [u8; 32],
-    pub new_root: [u8; 32],
+    pub old_root: Vec<u8>,
+    pub new_root: Vec<u8>,
     pub elf_sha256: String,
 }
 
@@ -55,7 +55,7 @@ pub struct Block {
 trait Chain {
     fn witness(&self, point: &Point, records: &[Rec]) -> Result<(Vec<u8>, Sidecar)>;
     fn apply(&mut self, point: &Point, records: &[Rec]) -> Result<()>;
-    fn root(&self) -> [u8; 32];
+    fn root(&self) -> Vec<u8>;
 }
 
 impl<H: ImmHasher> Chain for ImmState<H> {
@@ -65,8 +65,8 @@ impl<H: ImmHasher> Chain for ImmState<H> {
     fn apply(&mut self, point: &Point, records: &[Rec]) -> Result<()> {
         ImmState::apply(self, point, records)
     }
-    fn root(&self) -> [u8; 32] {
-        H::export(&self.map.root())
+    fn root(&self) -> Vec<u8> {
+        H::export(&self.map.root()).as_ref().to_vec()
     }
 }
 
@@ -79,13 +79,13 @@ impl<H: Hasher + JmtHasher, S: SimpleHasher> Chain for Jellyfish<H, S> {
     fn apply(&mut self, _point: &Point, records: &[Rec]) -> Result<()> {
         self.0.apply(records)
     }
-    fn root(&self) -> [u8; 32] {
-        self.0.root.0
+    fn root(&self) -> Vec<u8> {
+        self.0.root.0.to_vec()
     }
 }
 
-/// The `consecutive` subcommand: on each batch arm, `blocks` blocks of new records, then `blocks`
-/// blocks of the mixed workload, all on one state.
+/// The `consecutive` subcommand: on each of the four original batch arms, `blocks` blocks of new
+/// records, then `blocks` blocks of the mixed workload, all on one state.
 pub async fn run(blocks: u64, k: u32, state: u64) -> Result<()> {
     fs::create_dir_all("results")?;
     // A run that fails leaves the last complete results in place.
@@ -175,7 +175,7 @@ async fn chain(
         let words = measure::aligned(&witness);
         let witness = measure::as_bytes(&words);
 
-        let (expected, calls) = measure::expected_run(arm, witness);
+        let (expected, calls, _) = measure::expected_run(arm, witness);
         let mut stdin = SP1Stdin::new();
         stdin.write_slice(witness);
         let (public_values, report) = light
@@ -192,7 +192,7 @@ async fn chain(
             "block {block} starts at another length"
         );
         ensure!(
-            sidecar.expected_new_root == Some(expected.new_root),
+            sidecar.expected_new_root.as_ref() == Some(&expected.new_root),
             "block {block} ends at another root than the host's"
         );
         map.apply(&point, &records)?;
@@ -200,7 +200,7 @@ async fn chain(
             map.root() == expected.new_root,
             "block {block} ends at another root than the applied state's"
         );
-        root = expected.new_root;
+        root = expected.new_root.clone();
 
         let gas = report.gas().unwrap_or_default();
         println!(

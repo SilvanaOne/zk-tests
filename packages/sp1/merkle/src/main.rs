@@ -53,10 +53,10 @@ enum Command {
     },
     /// Measures a named list of points, skipping any already recorded.
     Run {
-        /// execute, deep, r1, r1s, r2a, r2b, r3, r3s, r4, r5 or compressed.
+        /// execute, deep, r1, r1s, r2a, r2b, r3, r3s, r4, r5, compressed, hashes-quick or hashes.
         round: String,
     },
-    /// Executes consecutive blocks on one growing state, on each batch arm, chaining their roots.
+    /// Executes consecutive blocks on one growing state, on the four original batch arms.
     Consecutive {
         /// Blocks of new records, and then as many of the mixed workload.
         #[arg(long, default_value_t = 20)]
@@ -81,7 +81,12 @@ enum Command {
         output: PathBuf,
     },
     /// Prints tables from the recorded runs.
-    Report,
+    Report {
+        /// Also lists proofs of earlier builds of a guest, where the current build executes the
+        /// same point with the same witness, instructions, gas, opcodes and precompile calls.
+        #[arg(long)]
+        earlier_builds: bool,
+    },
 }
 
 #[tokio::main]
@@ -140,12 +145,12 @@ async fn main() -> Result<()> {
             for point in &missing {
                 measure::run_point(point)?;
             }
-            report::print()?;
+            report::print(false)?;
         }
         Command::Consecutive { blocks, k, state } => consecutive::run(blocks, k, state).await?,
         Command::Prepare { points } => prepare::run(&points)?,
         Command::Measure { point, output } => measure::child(&point, &output).await?,
-        Command::Report => report::print()?,
+        Command::Report { earlier_builds } => report::print(earlier_builds)?,
     }
     Ok(())
 }

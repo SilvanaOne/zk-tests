@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, marker::PhantomData};
 
 use crate::{
-    hash::{Digest, ImmHasher},
+    hash::{Hasher, ImmHasher, PodDigest},
     imm::types::{
         IndexedMerkleMapError, InsertWitness, Leaf, MembershipProof, MerkleProof,
         NonMembershipProof, UpdateWitness,
@@ -13,15 +13,15 @@ use crate::{
 /// The sorted linked list of leaves and the tree over them.
 ///
 /// Leaves fill the tree left to right, so each level is a `Vec` and anything past its end is `EMPTY`.
-pub struct IndexedMerkleMap<H> {
+pub struct IndexedMerkleMap<H: Hasher> {
     height: usize,
-    leaves: Vec<Leaf>,
-    order: BTreeMap<Digest, usize>,
-    levels: Vec<Vec<Digest>>,
+    leaves: Vec<Leaf<H::Digest>>,
+    order: BTreeMap<H::Digest, usize>,
+    levels: Vec<Vec<H::Digest>>,
     _hasher: PhantomData<H>,
 }
 
-impl<H> Clone for IndexedMerkleMap<H> {
+impl<H: Hasher> Clone for IndexedMerkleMap<H> {
     fn clone(&self) -> Self {
         Self {
             height: self.height,
@@ -44,7 +44,7 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
     ///
     /// # Panics
     /// If a key repeats, a key is zero, or the records do not fit.
-    pub fn bulk_load(height: usize, records: impl Iterator<Item = (Digest, Digest)>) -> Self {
+    pub fn bulk_load(height: usize, records: impl Iterator<Item = (H::Digest, H::Digest)>) -> Self {
         assert!(
             (1..=63).contains(&height),
             "height must be between 1 and 63"
@@ -55,11 +55,11 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         leaves.extend(records.map(|(key, value)| Leaf {
             key,
             value,
-            next_key: Digest::ZERO,
+            next_key: <H::Digest as PodDigest>::ZERO,
         }));
         assert!(leaves.len() as u64 <= 1u64 << depth, "too many records");
 
-        let mut sorted: Vec<(Digest, usize)> = leaves
+        let mut sorted: Vec<(H::Digest, usize)> = leaves
             .iter()
             .enumerate()
             .map(|(index, leaf)| (leaf.key, index))
@@ -75,7 +75,9 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         for level in 0..depth {
             let parents = levels[level]
                 .chunks(2)
-                .map(|pair: &[Digest]| H::node_or_empty(&pair[0], pair.get(1).unwrap_or(&H::EMPTY)))
+                .map(|pair: &[H::Digest]| {
+                    H::node_or_empty(&pair[0], pair.get(1).unwrap_or(&H::EMPTY))
+                })
                 .collect();
             levels.push(parents);
         }
@@ -102,33 +104,33 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         self.leaves.len() as u64
     }
 
-    pub fn internal_root(&self) -> Digest {
+    pub fn internal_root(&self) -> H::Digest {
         self.levels[self.depth()][0]
     }
 
     /// The root with the length bound in.
-    pub fn root(&self) -> Digest {
+    pub fn root(&self) -> H::Digest {
         H::bind(&self.internal_root(), self.length())
     }
 
     /// The node at a level, or `EMPTY` past the filled part.
-    pub fn node(&self, level: usize, index: u64) -> Digest {
+    pub fn node(&self, level: usize, index: u64) -> H::Digest {
         self.levels[level]
             .get(index as usize)
             .copied()
             .unwrap_or(H::EMPTY)
     }
 
-    pub fn leaf(&self, index: u64) -> &Leaf {
+    pub fn leaf(&self, index: u64) -> &Leaf<H::Digest> {
         &self.leaves[index as usize]
     }
 
-    pub fn index_of(&self, key: &Digest) -> Option<u64> {
+    pub fn index_of(&self, key: &H::Digest) -> Option<u64> {
         self.order.get(key).map(|index| *index as u64)
     }
 
     /// The index of the leaf with the largest key below this one.
-    pub fn low_index(&self, key: &Digest) -> u64 {
+    pub fn low_index(&self, key: &H::Digest) -> u64 {
         // The sentinel's zero key is below every other key, so only a zero key finds nothing.
         self.order
             .range(..*key)
@@ -136,7 +138,7 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
             .map_or(0, |(_, index)| *index as u64)
     }
 
-    pub fn merkle_proof(&self, index: u64) -> MerkleProof {
+    pub fn merkle_proof(&self, index: u64) -> MerkleProof<H::Digest> {
         MerkleProof {
             siblings: (0..self.depth())
                 .map(|level| self.node(level, (index >> level) ^ 1))
@@ -144,11 +146,11 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         }
     }
 
-    pub fn get_option(&self, key: &Digest) -> Option<Digest> {
+    pub fn get_option(&self, key: &H::Digest) -> Option<H::Digest> {
         self.index_of(key).map(|index| self.leaf(index).value)
     }
 
-    pub fn get_membership_proof(&self, key: &Digest) -> Option<MembershipProof> {
+    pub fn get_membership_proof(&self, key: &H::Digest) -> Option<MembershipProof<H::Digest>> {
         let index = self.index_of(key)?;
         Some(MembershipProof {
             leaf: *self.leaf(index),
@@ -157,7 +159,10 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         })
     }
 
-    pub fn get_non_membership_proof(&self, key: &Digest) -> Option<NonMembershipProof> {
+    pub fn get_non_membership_proof(
+        &self,
+        key: &H::Digest,
+    ) -> Option<NonMembershipProof<H::Digest>> {
         if self.order.contains_key(key) {
             return None;
         }
@@ -169,7 +174,7 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         })
     }
 
-    fn write_leaf(&mut self, index: usize, leaf: Leaf) {
+    fn write_leaf(&mut self, index: usize, leaf: Leaf<H::Digest>) {
         let hash = leaf.hash::<H>();
         if index == self.leaves.len() {
             self.leaves.push(leaf);
@@ -179,8 +184,8 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         self.write_path(index, hash);
     }
 
-    fn write_path(&mut self, index: usize, hash: Digest) {
-        let write = |level: &mut Vec<Digest>, position: usize, digest: Digest| {
+    fn write_path(&mut self, index: usize, hash: H::Digest) {
+        let write = |level: &mut Vec<H::Digest>, position: usize, digest: H::Digest| {
             if position == level.len() {
                 level.push(digest);
             } else {
@@ -200,9 +205,9 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
     /// Inserts a new key and returns the witness a guest needs.
     pub fn insert_and_generate_witness(
         &mut self,
-        key: Digest,
-        value: Digest,
-    ) -> Result<InsertWitness, IndexedMerkleMapError> {
+        key: H::Digest,
+        value: H::Digest,
+    ) -> Result<InsertWitness<H::Digest>, IndexedMerkleMapError> {
         if self.order.contains_key(&key) {
             return Err(IndexedMerkleMapError::KeyAlreadyExists);
         }
@@ -241,9 +246,9 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
     /// Changes an existing key's value and returns the witness a guest needs.
     pub fn update_and_generate_witness(
         &mut self,
-        key: Digest,
-        value: Digest,
-    ) -> Result<UpdateWitness, IndexedMerkleMapError> {
+        key: H::Digest,
+        value: H::Digest,
+    ) -> Result<UpdateWitness<H::Digest>, IndexedMerkleMapError> {
         let membership_proof = self
             .get_membership_proof(&key)
             .ok_or(IndexedMerkleMapError::KeyDoesNotExist)?;
@@ -257,12 +262,20 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
         Ok(UpdateWitness { membership_proof })
     }
 
-    pub fn insert(&mut self, key: Digest, value: Digest) -> Result<(), IndexedMerkleMapError> {
+    pub fn insert(
+        &mut self,
+        key: H::Digest,
+        value: H::Digest,
+    ) -> Result<(), IndexedMerkleMapError> {
         self.insert_and_generate_witness(key, value).map(|_| ())
     }
 
     /// Returns the old value.
-    pub fn update(&mut self, key: Digest, value: Digest) -> Result<Digest, IndexedMerkleMapError> {
+    pub fn update(
+        &mut self,
+        key: H::Digest,
+        value: H::Digest,
+    ) -> Result<H::Digest, IndexedMerkleMapError> {
         let witness = self.update_and_generate_witness(key, value)?;
         Ok(witness.membership_proof.leaf.value)
     }
@@ -270,9 +283,9 @@ impl<H: ImmHasher> IndexedMerkleMap<H> {
     /// Inserts or updates, returning the old value if there was one.
     pub fn set(
         &mut self,
-        key: Digest,
-        value: Digest,
-    ) -> Result<Option<Digest>, IndexedMerkleMapError> {
+        key: H::Digest,
+        value: H::Digest,
+    ) -> Result<Option<H::Digest>, IndexedMerkleMapError> {
         if self.order.contains_key(&key) {
             self.update(key, value).map(Some)
         } else {

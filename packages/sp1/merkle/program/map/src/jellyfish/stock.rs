@@ -37,8 +37,8 @@ impl<'a> Frames<'a> {
     }
 }
 
-pub fn run<H: Hasher, S: SimpleHasher>(bytes: &[u8]) -> PublicValues {
-    let witness = Witness::parse(bytes);
+pub fn run<H: Hasher<Digest = Digest>, S: SimpleHasher>(bytes: &[u8]) -> PublicValues {
+    let witness = Witness::<Digest>::parse(bytes);
     let header = witness.header;
     let version = state_version(TREE_JMT, H::ID);
     let old_root = H::export(&header.old_root);

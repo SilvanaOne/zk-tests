@@ -6,9 +6,12 @@ use std::{collections::HashMap, fs, path::Path, process::Command};
 use anyhow::{Context, Result, ensure};
 use jmt::SimpleHasher;
 use merkle_map::{
-    hash::{Hasher, ImmHasher, JmtHasher, Poseidon2, Sha256Raw},
+    hash::{
+        Blake3, Hasher, ImmHasher, JmtHasher, Keccak256, NoHash, PodDigest, Poseidon2, Sha3_384,
+        Sha3_512, Sha256Raw,
+    },
     jellyfish::hashers::{PoseidonNode, PoseidonSponge},
-    record::{ABI_VERSION, HEADER_BYTES, Header},
+    record::{ABI_VERSION, Header},
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,15 +36,15 @@ pub struct Sidecar {
     pub apply_ms: f64,
     pub witness_ms: f64,
     pub frames: Option<FrameStats>,
-    /// The host's own new root, which the engine's output must equal.
-    pub expected_new_root: Option<[u8; 32]>,
+    /// The host's own new root, which the engine's output must equal, as many bytes as a digest.
+    pub expected_new_root: Option<Vec<u8>>,
     pub tags: Option<u64>,
     pub digests: Option<u64>,
 }
 
 /// Lays out a witness: header, records, old payloads, engine region.
-pub fn assemble(
-    mut header: Header,
+pub fn assemble<D: PodDigest>(
+    mut header: Header<D>,
     records: &[u8],
     olds: &[u8],
     engine: &[u8],
@@ -50,10 +53,11 @@ pub fn assemble(
     header.records_bytes = records.len() as u64;
     header.olds_bytes = olds.len() as u64;
     header.engine_bytes = engine.len() as u64;
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + records.len() + olds.len() + engine.len());
+    let header_bytes = size_of::<Header<D>>();
+    let mut bytes = Vec::with_capacity(header_bytes + records.len() + olds.len() + engine.len());
     // SAFETY: the header is `repr(C)` with no padding.
     bytes.extend_from_slice(unsafe {
-        core::slice::from_raw_parts((&raw const header).cast::<u8>(), HEADER_BYTES)
+        core::slice::from_raw_parts((&raw const header).cast::<u8>(), header_bytes)
     });
     bytes.extend_from_slice(records);
     bytes.extend_from_slice(olds);
@@ -117,6 +121,13 @@ pub fn run(list: &Path) -> Result<()> {
         Group::JmtPoseidon2Node => jmt_group::<Poseidon2<Native>, PoseidonNode<Native>>(&points),
         Group::ImmSha256 => imm_group::<Sha256Raw<Native>>(&points),
         Group::ImmPoseidon2 => imm_group::<Poseidon2<Native>>(&points),
+        Group::ImmKeccak256 => imm_group::<Keccak256<Native>>(&points),
+        Group::ImmSha3_384 => imm_group::<Sha3_384<Native>>(&points),
+        Group::ImmSha3_512 => imm_group::<Sha3_512<Native>>(&points),
+        Group::ImmBlake3 => imm_group::<Blake3<Native>>(&points),
+        Group::ImmBaseline => imm_group::<NoHash<8>>(&points),
+        Group::ImmBaseline48 => imm_group::<NoHash<12>>(&points),
+        Group::ImmBaseline64 => imm_group::<NoHash<16>>(&points),
     }
 }
 
@@ -190,6 +201,13 @@ pub fn witness_for(point: &Point) -> Result<(Vec<u8>, Sidecar)> {
         Group::JmtSha256 => jmt::<Sha256Raw<Native>, sha2::Sha256>(point),
         Group::JmtPoseidon2Sponge => jmt::<Poseidon2<Native>, PoseidonSponge<Native>>(point),
         Group::JmtPoseidon2Node => jmt::<Poseidon2<Native>, PoseidonNode<Native>>(point),
+        Group::ImmKeccak256 => imm::<Keccak256<Native>>(point),
+        Group::ImmSha3_384 => imm::<Sha3_384<Native>>(point),
+        Group::ImmSha3_512 => imm::<Sha3_512<Native>>(point),
+        Group::ImmBlake3 => imm::<Blake3<Native>>(point),
+        Group::ImmBaseline => imm::<NoHash<8>>(point),
+        Group::ImmBaseline48 => imm::<NoHash<12>>(point),
+        Group::ImmBaseline64 => imm::<NoHash<16>>(point),
     }
 }
 
@@ -197,9 +215,9 @@ fn save(point: &Point, witness: &[u8], sidecar: &Sidecar) -> Result<()> {
     // The engine must reach the host's own root before a witness is worth keeping.
     let words = crate::measure::aligned(witness);
     let output = point.arm.native(crate::measure::as_bytes(&words));
-    if let Some(expected) = sidecar.expected_new_root {
+    if let Some(expected) = &sidecar.expected_new_root {
         ensure!(
-            output.new_root == expected,
+            output.new_root == *expected,
             "{}: the engine's new root differs from the host's",
             point.witness_id()
         );

@@ -136,3 +136,47 @@ pub mod poseidon2 {
         unsafe { state.as_mut_ptr().cast::<[u32; 8]>().read() }
     }
 }
+
+/// The BLAKE3 compression function, for the node guest.
+pub mod raw_blake3;
+
+impl Input {
+    /// Returns each set as `N` lanes, for sets of exactly `8 * N` bytes.
+    pub fn lanes<const N: usize>(&self) -> &[[u64; N]] {
+        assert_eq!(self.size, 8 * N);
+        // SAFETY: `read` checked the alignment and that the buffer holds `count` sets of `8 * N`
+        // bytes, with no padding at a multiple of 8.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr().cast(), self.count) }
+    }
+
+    /// Commits a digest accumulator longer than 4 lanes, folding lane `i` into lane `i % 4` so the
+    /// public values stay 48 bytes.
+    pub fn commit_folded<const N: usize>(&self, acc: &[u64; N]) {
+        let mut folded = [0u64; 4];
+        for (i, lane) in acc.iter().enumerate() {
+            folded[i % 4] ^= lane;
+        }
+        self.commit(&folded);
+    }
+}
+
+/// A digest buffer of `N` lanes, which a byte API can write and the guest reads back as lanes.
+pub struct LaneBuf<const N: usize>(pub [u64; N]);
+
+impl<const N: usize> LaneBuf<N> {
+    pub fn new() -> Self {
+        Self([0; N])
+    }
+
+    #[inline(always)]
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `N` lanes are `8 * N` bytes, and any bytes are valid `u64`s.
+        unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 8 * N) }
+    }
+}
+
+impl<const N: usize> Default for LaneBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

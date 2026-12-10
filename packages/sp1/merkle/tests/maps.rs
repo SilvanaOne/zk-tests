@@ -10,7 +10,7 @@ use std::{
 
 use jmt::{JellyfishMerkleTree, KeyHash, SimpleHasher};
 use merkle_bench::{
-    arm::Arm,
+    arm::{Arm, Output},
     imm_state::{ImmState, batch_witness, batch_witness_of, chained_witness, chained_witness_of},
     jmt_state::{self, State},
     measure::{aligned, as_bytes},
@@ -19,7 +19,10 @@ use merkle_bench::{
     workload::{self, Rec},
 };
 use merkle_map::{
-    hash::{Digest, Hasher, ImmHasher, JmtHasher, Poseidon2, Sha2Crate, Sha256Raw},
+    hash::{
+        Blake3, Digest, Hasher, ImmHasher, JmtHasher, Keccak256, NoHash, PodDigest, Poseidon2,
+        Sha2Crate, Sha3_384, Sha3_512, Sha256Raw,
+    },
     imm::{
         batch::{BlockHeader, TouchedLeaf},
         host::IndexedMerkleMap,
@@ -27,12 +30,54 @@ use merkle_map::{
         types::{IndexedMerkleMapError, InsertWitness},
     },
     jellyfish::hashers::{PoseidonNode, PoseidonSponge, Sha2Counted, Sha256Stream},
-    record::{HEADER_BYTES, Header, OP_INSERT, OP_UPDATE, PublicValues},
+    record::{HEADER_BYTES, Header, OP_INSERT, OP_UPDATE},
 };
 use sha2::Digest as _;
 
 type Sha = Sha256Raw<Native>;
 type Pos = Poseidon2<Native>;
+type Kec = Keccak256<Native>;
+type S384 = Sha3_384<Native>;
+type S512 = Sha3_512<Native>;
+type B3 = Blake3<Native>;
+
+/// Runs a check generic over the digest with an arm's digest width.
+macro_rules! by_width {
+    ($arm:expr, $check:ident($($arg:expr),*)) => {
+        match $arm.digest_bytes() {
+            32 => $check::<Digest<8>>($($arg),*),
+            48 => $check::<Digest<12>>($($arg),*),
+            64 => $check::<Digest<16>>($($arg),*),
+            other => unreachable!("no arm has {other}-byte digests"),
+        }
+    };
+}
+
+/// Runs a check generic over the hash with each indexed-map hash that only has a batch arm.
+macro_rules! with_batch_only_hashes {
+    ($check:ident) => {
+        $check::<Kec>(Arm::ImmBatchKeccak256);
+        $check::<S384>(Arm::ImmBatchSha3_384);
+        $check::<S512>(Arm::ImmBatchSha3_512);
+        $check::<B3>(Arm::ImmBatchBlake3);
+        $check::<NoHash<8>>(Arm::ImmBatchBaseline);
+        $check::<NoHash<12>>(Arm::ImmBatchBaseline48);
+        $check::<NoHash<16>>(Arm::ImmBatchBaseline64);
+    };
+}
+
+/// The same for checks that take no arm.
+macro_rules! for_batch_only_hashes {
+    ($check:ident) => {
+        $check::<Kec>();
+        $check::<S384>();
+        $check::<S512>();
+        $check::<B3>();
+        $check::<NoHash<8>>();
+        $check::<NoHash<12>>();
+        $check::<NoHash<16>>();
+    };
+}
 
 fn point(arm: Arm, workload: Workload, k: u32, state: u64, height: u32, sub_batches: u32) -> Point {
     Point {
@@ -52,7 +97,7 @@ fn point(arm: Arm, workload: Workload, k: u32, state: u64, height: u32, sub_batc
     }
 }
 
-fn run(arm: Arm, witness: &[u8]) -> PublicValues {
+fn run(arm: Arm, witness: &[u8]) -> Output {
     arm.native(as_bytes(&aligned(witness)))
 }
 
@@ -112,29 +157,36 @@ fn assert_rejected(arm: Arm, witness: &[u8], reason: &str) {
 }
 
 /// A witness split back into what `assemble` takes.
-fn regions(witness: &[u8]) -> (Header, Vec<u8>, Vec<u8>, Vec<u8>) {
+fn regions<D: PodDigest>(witness: &[u8]) -> (Header<D>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let words = aligned(witness);
     // SAFETY: the buffer starts with a header.
-    let header: Header = unsafe { as_bytes(&words).as_ptr().cast::<Header>().read() };
-    let records_end = HEADER_BYTES + header.records_bytes as usize;
+    let header: Header<D> = unsafe { as_bytes(&words).as_ptr().cast::<Header<D>>().read() };
+    let header_bytes = size_of::<Header<D>>();
+    let records_end = header_bytes + header.records_bytes as usize;
     let olds_end = records_end + header.olds_bytes as usize;
     (
         header,
-        witness[HEADER_BYTES..records_end].to_vec(),
+        witness[header_bytes..records_end].to_vec(),
         witness[records_end..olds_end].to_vec(),
         witness[olds_end..].to_vec(),
     )
 }
 
-fn digest(seed: u64) -> Digest {
-    // Stays below the KoalaBear modulus in every limb, for both hashes.
-    Digest(core::array::from_fn(|i| {
-        ((seed
+/// A digest of any width. It stays below the KoalaBear modulus in every limb, for Poseidon2.
+fn wide<D: PodDigest>(seed: u64) -> D {
+    let mut digest = D::ZERO;
+    for (i, word) in digest.words_mut().iter_mut().enumerate() {
+        *word = ((seed
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .rotate_left(i as u32 * 7)
             >> 8) as u32)
-            & 0x00ff_ffff
-    }))
+            & 0x00ff_ffff;
+    }
+    digest
+}
+
+fn digest(seed: u64) -> Digest {
+    wide(seed)
 }
 
 fn sha256_hex_words(bytes: &[u8]) -> Digest {
@@ -294,8 +346,8 @@ fn imm_model<H: ImmHasher>() {
     let mut map = IndexedMerkleMap::<H>::new(HEIGHT);
     let mut model = BTreeMap::new();
     for step in 0..400u64 {
-        let key = digest(1 + step % 150);
-        let value = digest(10_000 + step);
+        let key = wide(1 + step % 150);
+        let value = wide(10_000 + step);
         let (internal, length) = (map.internal_root(), map.length());
         if model.contains_key(&key) {
             let witness = map.update_and_generate_witness(key, value).unwrap();
@@ -332,14 +384,14 @@ fn imm_model<H: ImmHasher>() {
     // The linked list visits every key in order.
     let mut walked = Vec::new();
     let mut key = map.leaf(0).next_key;
-    while key != Digest::ZERO {
+    while key != <H::Digest as PodDigest>::ZERO {
         walked.push(key);
         key = map.leaf(map.index_of(&key).unwrap()).next_key;
     }
     assert_eq!(walked, model.keys().copied().collect::<Vec<_>>());
 
     // Loading the same leaves at once gives the same tree. Insert order sets leaf positions.
-    let ordered: Vec<(Digest, Digest)> = (1..map.length())
+    let ordered: Vec<(H::Digest, H::Digest)> = (1..map.length())
         .map(|index| (map.leaf(index).key, map.leaf(index).value))
         .collect();
     let bulk = IndexedMerkleMap::<H>::bulk_load(HEIGHT, ordered.into_iter());
@@ -357,13 +409,18 @@ fn imm_tracks_a_plain_map_with_poseidon2() {
 }
 
 #[test]
+fn imm_tracks_a_plain_map_with_every_batch_only_hash() {
+    for_batch_only_hashes!(imm_model);
+}
+
+#[test]
 fn imm_crate_and_raw_sha256_build_the_same_tree() {
     let mut raw = IndexedMerkleMap::<Sha>::new(8);
     let mut krate = IndexedMerkleMap::<Sha2Crate<Native>>::new(8);
     assert_eq!(raw.root(), krate.root());
     for step in 0..60 {
-        raw.insert(digest(step + 1), digest(step + 100)).unwrap();
-        krate.insert(digest(step + 1), digest(step + 100)).unwrap();
+        raw.insert(wide(step + 1), wide(step + 100)).unwrap();
+        krate.insert(wide(step + 1), wide(step + 100)).unwrap();
         assert_eq!(raw.root(), krate.root());
     }
 }
@@ -371,18 +428,18 @@ fn imm_crate_and_raw_sha256_build_the_same_tree() {
 fn imm_capacity<H: ImmHasher>() {
     let mut map = IndexedMerkleMap::<H>::new(3);
     for step in 1..4 {
-        map.insert(digest(step), digest(step)).unwrap();
+        map.insert(wide(step), wide(step)).unwrap();
     }
     assert_eq!(
-        map.insert(digest(9), digest(9)),
+        map.insert(wide(9), wide(9)),
         Err(IndexedMerkleMapError::TreeFull)
     );
     assert_eq!(
-        map.insert(digest(1), digest(9)),
+        map.insert(wide(1), wide(9)),
         Err(IndexedMerkleMapError::KeyAlreadyExists)
     );
     assert_eq!(
-        map.update(digest(9), digest(9)),
+        map.update(wide(9), wide(9)),
         Err(IndexedMerkleMapError::KeyDoesNotExist)
     );
 }
@@ -391,6 +448,7 @@ fn imm_capacity<H: ImmHasher>() {
 fn imm_reports_capacity_and_key_errors() {
     imm_capacity::<Sha>();
     imm_capacity::<Pos>();
+    for_batch_only_hashes!(imm_capacity);
 }
 
 /// What a forged insert must not get past.
@@ -400,12 +458,12 @@ fn imm_insert_rejections<H: ImmHasher>() {
     type Provable<H> = ProvableIndexedMerkleMap<H>;
     let mut map = IndexedMerkleMap::<H>::new(HEIGHT);
     for step in 1..=7 {
-        map.insert(digest(step * 11), digest(step)).unwrap();
+        map.insert(wide(step * 11), wide(step)).unwrap();
     }
     let (root, length) = (map.internal_root(), map.length());
-    let (key, value) = (digest(1000), digest(2000));
+    let (key, value) = (wide(1000), wide(2000));
     let good = map.clone().insert_and_generate_witness(key, value).unwrap();
-    let accepted = |witness: &InsertWitness| {
+    let accepted = |witness: &InsertWitness<H::Digest>| {
         Provable::<H>::insert(&root, length, witness, &key, &value, DEPTH)
     };
     assert_eq!(accepted(&good), {
@@ -416,11 +474,11 @@ fn imm_insert_rejections<H: ImmHasher>() {
 
     // Forged slot siblings, the way to claim any new root.
     let mut forged = good.clone();
-    forged.slot_proof.siblings[DEPTH - 1] = digest(777);
+    forged.slot_proof.siblings[DEPTH - 1] = wide(777);
     assert_eq!(accepted(&forged), Err(IndexedMerkleMapError::RootMismatch));
     for level in 0..DEPTH {
         let mut forged = good.clone();
-        forged.slot_proof.siblings[level] = digest(778 + level as u64);
+        forged.slot_proof.siblings[level] = wide(778 + level as u64);
         assert!(
             accepted(&forged).is_err(),
             "forged slot sibling at level {level}"
@@ -445,11 +503,11 @@ fn imm_insert_rejections<H: ImmHasher>() {
     long.non_membership_proof
         .merkle_proof
         .siblings
-        .push(digest(5));
+        .push(wide(5));
     assert_eq!(accepted(&long), Err(IndexedMerkleMapError::InvalidProof));
 
     // A low leaf that does not bracket the key, or is not in the tree.
-    let wrong = map.get_membership_proof(&digest(11)).unwrap();
+    let wrong = map.get_membership_proof(&wide(11)).unwrap();
     let mut predecessor = good.clone();
     predecessor.non_membership_proof.low_leaf = wrong.leaf;
     predecessor.non_membership_proof.index = wrong.index;
@@ -459,20 +517,30 @@ fn imm_insert_rejections<H: ImmHasher>() {
         assert!(accepted(&predecessor).is_err());
     }
     let mut tampered = good.clone();
-    tampered.non_membership_proof.low_leaf.next_key = Digest::ZERO;
+    tampered.non_membership_proof.low_leaf.next_key = <H::Digest as PodDigest>::ZERO;
     assert!(accepted(&tampered).is_err());
     let mut tampered = good.clone();
     tampered.non_membership_proof.index ^= 1;
     assert!(accepted(&tampered).is_err());
     let mut tampered = good.clone();
-    tampered.non_membership_proof.merkle_proof.siblings[0] = digest(9);
+    tampered.non_membership_proof.merkle_proof.siblings[0] = wide(9);
     assert!(accepted(&tampered).is_err());
 
     // A key that is present, the zero key, and the wrong old root or length.
-    let present = digest(11);
+    let present = wide(11);
     assert!(Provable::<H>::insert(&root, length, &good, &present, &value, DEPTH).is_err());
-    assert!(Provable::<H>::insert(&root, length, &good, &Digest::ZERO, &value, DEPTH).is_err());
-    assert!(Provable::<H>::insert(&digest(1), length, &good, &key, &value, DEPTH).is_err());
+    assert!(
+        Provable::<H>::insert(
+            &root,
+            length,
+            &good,
+            &<H::Digest as PodDigest>::ZERO,
+            &value,
+            DEPTH
+        )
+        .is_err()
+    );
+    assert!(Provable::<H>::insert(&wide(1), length, &good, &key, &value, DEPTH).is_err());
     assert!(Provable::<H>::insert(&root, length, &good, &key, &value, DEPTH - 1).is_err());
 
     // A full tree has no slot, even if the bits would wrap to one.
@@ -492,30 +560,29 @@ fn imm_insert_rejects_forgeries_with_poseidon2() {
     imm_insert_rejections::<Pos>();
 }
 
+#[test]
+fn imm_insert_rejects_forgeries_with_every_batch_only_hash() {
+    for_batch_only_hashes!(imm_insert_rejections);
+}
+
 /// A low leaf at the slot just before the new one shares all but the last level with it.
 fn imm_shared_paths<H: ImmHasher>() {
     const HEIGHT: usize = 5;
     let mut map = IndexedMerkleMap::<H>::new(HEIGHT);
-    map.insert(digest(1), digest(2)).unwrap();
-    let mut keys: Vec<Digest> = (10..14).map(digest).collect();
+    map.insert(wide(1), wide(2)).unwrap();
+    let mut keys: Vec<H::Digest> = (10..14).map(wide).collect();
     keys.sort_unstable();
     let last = map.length() - 1;
     let key = if keys[3] > map.leaf(last).key {
         keys[3]
     } else {
-        digest(99)
+        wide(99)
     };
     let (root, length) = (map.internal_root(), map.length());
-    let witness = map.insert_and_generate_witness(key, digest(3)).unwrap();
-    let new = ProvableIndexedMerkleMap::<H>::insert(
-        &root,
-        length,
-        &witness,
-        &key,
-        &digest(3),
-        HEIGHT - 1,
-    )
-    .unwrap();
+    let witness = map.insert_and_generate_witness(key, wide(3)).unwrap();
+    let new =
+        ProvableIndexedMerkleMap::<H>::insert(&root, length, &witness, &key, &wide(3), HEIGHT - 1)
+            .unwrap();
     assert_eq!(new, map.internal_root());
 }
 
@@ -523,13 +590,15 @@ fn imm_shared_paths<H: ImmHasher>() {
 fn imm_insert_handles_shared_paths() {
     imm_shared_paths::<Sha>();
     imm_shared_paths::<Pos>();
+    for_batch_only_hashes!(imm_shared_paths);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Engines against each other, and the batch verifier's rejections
 // ---------------------------------------------------------------------------------------------
 
-fn imm_engines_agree<H: ImmHasher>(chained: Arm, batch: Arm) {
+/// Without a chained arm, the batch engine in one block is the reference for the others.
+fn imm_engines_agree<H: ImmHasher>(chained: Option<Arm>, batch: Arm) {
     for (workload, k, state) in [
         (Workload::Insert, 40, 300),
         (Workload::Update, 40, 300),
@@ -538,11 +607,16 @@ fn imm_engines_agree<H: ImmHasher>(chained: Arm, batch: Arm) {
         (Workload::Insert, 8, 1),
         (Workload::Append, 20, 7),
     ] {
-        let base = point(chained, workload, k, state, 12, 1);
+        let reference_arm = chained.unwrap_or(batch);
+        let base = point(reference_arm, workload, k, state, 12, 1);
         let imm = ImmState::<H>::build(&base);
-        let (witness, sidecar) = chained_witness(&base, &imm).unwrap();
-        let reference = run(chained, &witness);
+        let (witness, sidecar) = match chained {
+            Some(_) => chained_witness(&base, &imm).unwrap(),
+            None => batch_witness(&base, &imm).unwrap(),
+        };
+        let reference = run(reference_arm, &witness);
         assert_eq!(reference.new_root, sidecar.expected_new_root.unwrap());
+        assert_eq!(reference.new_root.len(), batch.digest_bytes());
 
         for sub_batches in [1, 5, k] {
             let mut this = point(batch, workload, k, state, 12, sub_batches);
@@ -566,15 +640,23 @@ fn imm_engines_agree<H: ImmHasher>(chained: Arm, batch: Arm) {
 
 #[test]
 fn imm_chained_and_batch_reach_one_root_with_sha256() {
-    imm_engines_agree::<Sha>(Arm::ImmChainedSha256, Arm::ImmBatchSha256);
+    imm_engines_agree::<Sha>(Some(Arm::ImmChainedSha256), Arm::ImmBatchSha256);
 }
 
 #[test]
 fn imm_chained_and_batch_reach_one_root_with_poseidon2() {
-    imm_engines_agree::<Pos>(Arm::ImmChainedPoseidon2, Arm::ImmBatchPoseidon2);
+    imm_engines_agree::<Pos>(Some(Arm::ImmChainedPoseidon2), Arm::ImmBatchPoseidon2);
 }
 
-fn imm_records_build_on_each_other<H: ImmHasher>(chained: Arm, batch: Arm) {
+#[test]
+fn imm_batches_in_any_blocks_reach_the_host_root_with_every_batch_only_hash() {
+    fn check<H: ImmHasher>(batch: Arm) {
+        imm_engines_agree::<H>(None, batch);
+    }
+    with_batch_only_hashes!(check);
+}
+
+fn imm_records_build_on_each_other<H: ImmHasher>(chained: Option<Arm>, batch: Arm) {
     // Sequential keys make the order exact: 21 and 23 are new, 22's low leaf is the new 21, and 23
     // is then updated twice within the batch.
     let base = point(batch, Workload::Append, 5, 20, 10, 1);
@@ -624,6 +706,7 @@ fn imm_records_build_on_each_other<H: ImmHasher>(chained: Arm, batch: Arm) {
     let (witness, sidecar) = batch_witness_of(&base, &imm, records.clone()).unwrap();
     let output = run(batch, &witness);
     assert_eq!(output.new_root, sidecar.expected_new_root.unwrap());
+    let Some(chained) = chained else { return };
     let (witness, sidecar) = chained_witness_of(&base, &imm, records).unwrap();
     let reference = run(chained, &witness);
     assert_eq!(reference.new_root, sidecar.expected_new_root.unwrap());
@@ -632,24 +715,31 @@ fn imm_records_build_on_each_other<H: ImmHasher>(chained: Arm, batch: Arm) {
 
 #[test]
 fn imm_records_in_one_batch_can_build_on_each_other() {
-    imm_records_build_on_each_other::<Sha>(Arm::ImmChainedSha256, Arm::ImmBatchSha256);
-    imm_records_build_on_each_other::<Pos>(Arm::ImmChainedPoseidon2, Arm::ImmBatchPoseidon2);
+    imm_records_build_on_each_other::<Sha>(Some(Arm::ImmChainedSha256), Arm::ImmBatchSha256);
+    imm_records_build_on_each_other::<Pos>(Some(Arm::ImmChainedPoseidon2), Arm::ImmBatchPoseidon2);
+    fn check<H: ImmHasher>(batch: Arm) {
+        imm_records_build_on_each_other::<H>(None, batch);
+    }
+    with_batch_only_hashes!(check);
 }
 
 /// A view of a batch witness, to tamper with.
 struct BatchLayout {
+    header: usize,
     engine: usize,
     touched: usize,
     siblings: usize,
     records: usize,
     stride: usize,
+    digest: usize,
+    touched_leaf: usize,
 }
 
-fn batch_layout(witness: &[u8]) -> BatchLayout {
+fn batch_layout<D: PodDigest>(witness: &[u8]) -> BatchLayout {
     let words = aligned(witness);
     // SAFETY: the buffer starts with a header.
-    let header: Header = unsafe { as_bytes(&words).as_ptr().cast::<Header>().read() };
-    let engine = HEADER_BYTES + (header.records_bytes + header.olds_bytes) as usize;
+    let header: Header<D> = unsafe { as_bytes(&words).as_ptr().cast::<Header<D>>().read() };
+    let engine = size_of::<Header<D>>() + (header.records_bytes + header.olds_bytes) as usize;
     let block: BlockHeader = unsafe {
         as_bytes(&words)[engine..]
             .as_ptr()
@@ -657,15 +747,17 @@ fn batch_layout(witness: &[u8]) -> BatchLayout {
             .read()
     };
     BatchLayout {
+        header: size_of::<Header<D>>(),
         engine,
         touched: block.touched as usize,
         siblings: block.siblings as usize,
         records: header.records as usize,
         stride: 8 + 88 + 24,
+        digest: D::BYTES,
+        touched_leaf: size_of::<TouchedLeaf<D>>(),
     }
 }
 
-const TOUCHED_BYTES: usize = size_of::<TouchedLeaf>();
 const BLOCK_BYTES: usize = size_of::<BlockHeader>();
 
 fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
@@ -673,10 +765,12 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
     let imm = ImmState::<H>::build(&base);
     let (good, _) = batch_witness(&base, &imm).unwrap();
     assert!(!rejects(arm, &good));
-    let layout = batch_layout(&good);
+    let layout = batch_layout::<H::Digest>(&good);
     assert!(layout.touched >= 2 && layout.siblings >= 2);
+    // A touched leaf is its index, then its key, value and next key.
+    let (digest, touched_leaf) = (layout.digest, layout.touched_leaf);
     let leaves = layout.engine + BLOCK_BYTES;
-    let siblings = leaves + layout.touched * TOUCHED_BYTES;
+    let siblings = leaves + layout.touched * touched_leaf;
 
     let tampered = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut witness = good.clone();
@@ -689,15 +783,23 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
 
     check("a changed first sibling", &|w| w[siblings] ^= 1);
     check("a changed last sibling", &|w| {
-        w[siblings + (layout.siblings - 1) * 32] ^= 1
+        w[siblings + (layout.siblings - 1) * digest] ^= 1
+    });
+    check("a changed last byte of the last sibling", &|w| {
+        w[siblings + layout.siblings * digest - 1] ^= 1
     });
     check("a changed touched leaf key", &|w| w[leaves + 8] ^= 1);
-    check("a changed touched leaf value", &|w| w[leaves + 8 + 32] ^= 1);
+    check("a changed touched leaf value", &|w| {
+        w[leaves + 8 + digest] ^= 1
+    });
     check("a changed touched leaf next key", &|w| {
-        w[leaves + 8 + 64] ^= 1
+        w[leaves + 8 + 2 * digest] ^= 1
+    });
+    check("a changed last byte of a touched leaf", &|w| {
+        w[leaves + touched_leaf - 1] ^= 1
     });
     check("a touched leaf out of order", &|w| {
-        let (first, second) = (leaves, leaves + TOUCHED_BYTES);
+        let (first, second) = (leaves, leaves + touched_leaf);
         let a: [u8; 8] = w[first..first + 8].try_into().unwrap();
         let b: [u8; 8] = w[second..second + 8].try_into().unwrap();
         w[first..first + 8].copy_from_slice(&b);
@@ -705,10 +807,10 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
     });
     check("a repeated touched index", &|w| {
         let first: [u8; 8] = w[leaves..leaves + 8].try_into().unwrap();
-        w[leaves + TOUCHED_BYTES..leaves + TOUCHED_BYTES + 8].copy_from_slice(&first);
+        w[leaves + touched_leaf..leaves + touched_leaf + 8].copy_from_slice(&first);
     });
     check("a touched index past the old leaves", &|w| {
-        let last = leaves + (layout.touched - 1) * TOUCHED_BYTES;
+        let last = leaves + (layout.touched - 1) * touched_leaf;
         w[last..last + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
     });
     check("a missing sibling", &|w| {
@@ -719,8 +821,8 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
         );
         w[layout.engine + 16..layout.engine + 24].copy_from_slice(&(count - 1).to_le_bytes());
         let end = w.len();
-        w.truncate(end - 32);
-        patch_engine_bytes(w, -32);
+        w.truncate(end - digest);
+        patch_engine_bytes(w, -(digest as i64));
     });
     check("an extra sibling", &|w| {
         let count = u64::from_le_bytes(
@@ -729,8 +831,8 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
                 .unwrap(),
         );
         w[layout.engine + 16..layout.engine + 24].copy_from_slice(&(count + 1).to_le_bytes());
-        w.extend_from_slice(&[0u8; 32]);
-        patch_engine_bytes(w, 32);
+        w.extend_from_slice(&vec![0u8; digest]);
+        patch_engine_bytes(w, digest as i64);
     });
     check("a trailing witness", &|w| {
         w.extend_from_slice(&[0u8; 8]);
@@ -750,14 +852,14 @@ fn imm_batch_rejections<H: ImmHasher>(arm: Arm) {
         w[header_offset_height()] ^= 1;
     });
     check("a hint past the end", &|w| {
-        let meta = HEADER_BYTES;
+        let meta = layout.header;
         w[meta + 1..meta + 8].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0]);
     });
 
     // Records are bound: changing one changes the commitment or fails.
     let original = run(arm, &good);
     for record in 0..layout.records.min(5) {
-        let arg = HEADER_BYTES + record * layout.stride + 8 + 88;
+        let arg = layout.header + record * layout.stride + 8 + 88;
         let changed = tampered(&|w: &mut Vec<u8>| w[arg] ^= 1);
         if !rejects(arm, &changed) {
             assert_ne!(run(arm, &changed).batch_hash, original.batch_hash);
@@ -859,6 +961,11 @@ fn imm_batch_rejects_tampering_with_poseidon2() {
 }
 
 #[test]
+fn imm_batch_rejects_tampering_with_every_batch_only_hash() {
+    with_batch_only_hashes!(imm_batch_rejections);
+}
+
+#[test]
 fn imm_batch_rejects_records_that_break_the_list() {
     let arm = Arm::ImmBatchSha256;
     let base = point(arm, Workload::Insert, 6, 50, 8, 1);
@@ -866,7 +973,7 @@ fn imm_batch_rejects_records_that_break_the_list() {
 
     // Two inserts of one key: the host refuses, so build the witness for one and repeat the record.
     let (good, _) = batch_witness(&base, &imm).unwrap();
-    let layout = batch_layout(&good);
+    let layout = batch_layout::<Digest>(&good);
     let first = HEADER_BYTES;
     let mut repeated = good.clone();
     let record: Vec<u8> = repeated[first..first + layout.stride].to_vec();
@@ -926,7 +1033,7 @@ fn jmt_root<S: SimpleHasher>(pairs: &[(KeyHash, Vec<u8>)]) -> [u8; 32] {
 }
 
 /// Keys sharing a prefix of the given number of bits, built in path order for this hash.
-fn keys_with_prefix<H: Hasher>(prefix_bits: usize, count: u64) -> Vec<[u8; 32]> {
+fn keys_with_prefix<H: JmtHasher>(prefix_bits: usize, count: u64) -> Vec<[u8; 32]> {
     (0..count)
         .map(|index| {
             let mut key = [0u8; 32];
@@ -1317,19 +1424,16 @@ fn jmt_batch_rejects_tampering_with_poseidon2() {
 /// the public values must show that the run stopped.
 fn stopped_runs_prove_no_transition(arm: Arm, witness: &[u8]) {
     let full = run(arm, witness);
-    assert_ne!(full.new_root, [0u8; 32], "{}", arm.name());
+    let zero = vec![0u8; arm.digest_bytes()];
+    assert_eq!(full.new_root.len(), zero.len(), "{}", arm.name());
+    assert_ne!(full.new_root, zero, "{}", arm.name());
     assert_eq!(full.stop_after, 0);
     for stop in [1u32, 2] {
         let mut stopped = witness.to_vec();
         let offset = core::mem::offset_of!(Header, stop_after);
         stopped[offset..offset + 4].copy_from_slice(&stop.to_le_bytes());
         let output = run(arm, &stopped);
-        assert_eq!(
-            output.new_root,
-            [0u8; 32],
-            "{} stopped at {stop}",
-            arm.name()
-        );
+        assert_eq!(output.new_root, zero, "{} stopped at {stop}", arm.name());
         assert_eq!(output.new_len, 0, "{} stopped at {stop}", arm.name());
         assert_eq!(output.stop_after, stop, "{} stopped at {stop}", arm.name());
         assert_ne!(output.as_bytes(), full.as_bytes());
@@ -1378,38 +1482,53 @@ fn unknown_stop_points_are_rejected() {
     }
 }
 
+/// A header that claims 2^31 records of 2^33 bytes each, in the layout of one digest width.
+fn wrapping_records<D: PodDigest>() -> Vec<u8> {
+    let header = Header::<D> {
+        records: 1 << 31,
+        key_size: u32::MAX,
+        value_size: u32::MAX - 7,
+        sub_batches: 0,
+        ..Default::default()
+    };
+    merkle_bench::prepare::assemble(header, &[], &[], &[]).0
+}
+
 /// Sizes chosen so a multiplication wraps must not pass for an empty batch or region.
 #[test]
 fn witness_sizes_that_wrap_are_rejected() {
     // The record size is 2^33, so 2^31 records would wrap to an empty region.
     for arm in Arm::ALL {
-        let header = Header {
-            records: 1 << 31,
-            key_size: u32::MAX,
-            value_size: u32::MAX - 7,
-            sub_batches: 0,
-            ..Default::default()
-        };
-        let (witness, _) = merkle_bench::prepare::assemble(header, &[], &[], &[]);
+        let witness = by_width!(arm, wrapping_records());
         assert_rejected(arm, &witness, "wrong record count");
     }
 
-    // A touched leaf is 104 bytes and a digest is 32, so these counts would wrap to nothing.
-    let arm = Arm::ImmBatchSha256;
-    let (good, _) =
-        merkle_bench::prepare::witness_for(&point(arm, Workload::Insert, 3, 40, 10, 1)).unwrap();
-    let engine = batch_layout(&good).engine;
-    let mut witness = good.clone();
-    witness[engine + 8..engine + 16].copy_from_slice(&(1u64 << 61).to_le_bytes());
-    assert_rejected(arm, &witness, "too many touched leaves");
-    let mut witness = good;
-    witness[engine + 16..engine + 24].copy_from_slice(&(1u64 << 59).to_le_bytes());
-    assert_rejected(arm, &witness, "too many siblings");
+    // A touched leaf is 104, 152 or 200 bytes and a digest 32, 48 or 64, so these counts would
+    // wrap to nothing.
+    for (arm, siblings) in [
+        (Arm::ImmBatchSha256, 1u64 << 59),
+        (Arm::ImmBatchSha3_384, 1 << 60),
+        (Arm::ImmBatchBaseline48, 1 << 60),
+        (Arm::ImmBatchSha3_512, 1 << 58),
+        (Arm::ImmBatchBaseline64, 1 << 58),
+    ] {
+        assert_eq!(siblings.wrapping_mul(arm.digest_bytes() as u64), 0);
+        let (good, _) =
+            merkle_bench::prepare::witness_for(&point(arm, Workload::Insert, 3, 40, 10, 1))
+                .unwrap();
+        let engine = by_width!(arm, batch_layout(&good)).engine;
+        let mut witness = good.clone();
+        witness[engine + 8..engine + 16].copy_from_slice(&(1u64 << 61).to_le_bytes());
+        assert_rejected(arm, &witness, "too many touched leaves");
+        let mut witness = good;
+        witness[engine + 16..engine + 24].copy_from_slice(&siblings.to_le_bytes());
+        assert_rejected(arm, &witness, "too many siblings");
+    }
 
     let arm = Arm::JmtBatchSha256;
     let (mut witness, _) =
         merkle_bench::prepare::witness_for(&point(arm, Workload::Insert, 3, 40, 0, 1)).unwrap();
-    let (header, ..) = regions(&witness);
+    let (header, ..) = regions::<Digest>(&witness);
     let engine = HEADER_BYTES + (header.records_bytes + header.olds_bytes) as usize;
     let count = u64::from_le_bytes(witness[engine + 8..engine + 16].try_into().unwrap());
     witness[engine + 8..engine + 16].copy_from_slice(&(count + (1 << 59)).to_le_bytes());
@@ -1422,7 +1541,7 @@ fn a_partial_old_payload_is_rejected() {
         let height = if arm.is_jmt() { 0 } else { 10 };
         let this = point(arm, Workload::Update, 3, 40, height, 1);
         let (witness, _) = merkle_bench::prepare::witness_for(&this).unwrap();
-        let (header, records, mut olds, engine) = regions(&witness);
+        let (header, records, mut olds, engine) = regions::<Digest>(&witness);
         olds.extend_from_slice(&[0u8; 8]);
         let (witness, _) = merkle_bench::prepare::assemble(header, &records, &olds, &engine);
         assert_rejected(arm, &witness, "partial old payload");
@@ -1457,7 +1576,7 @@ fn the_external_batch_hash_needs_only_sha256_and_the_records() {
         let output = run(arm, &witness);
 
         let words = aligned(&witness);
-        let witness = Witness::parse(as_bytes(&words));
+        let witness = Witness::<Digest>::parse(as_bytes(&words));
         let seed: [u32; 8] = [
             ABI_VERSION,
             output.state_version & 0xff_ffff,
@@ -1689,8 +1808,9 @@ fn jmt_batch_rejects_shapes_that_hide_or_invent_state() {
 
 fn imm_batch_rejects_records_out_of_place<H: ImmHasher>(arm: Arm) {
     const STRIDE: usize = 8 + 88 + 24;
+    let header_bytes = size_of::<Header<H::Digest>>();
     let swap_first_two = |witness: &mut [u8]| {
-        let (first, second) = witness[HEADER_BYTES..].split_at_mut(STRIDE);
+        let (first, second) = witness[header_bytes..].split_at_mut(STRIDE);
         first.swap_with_slice(&mut second[..STRIDE]);
     };
     let key = |index: u64| workload::key_preimage(9, 1000 + index, 84);
@@ -1736,7 +1856,7 @@ fn imm_batch_rejects_records_out_of_place<H: ImmHasher>(arm: Arm) {
     let imm = ImmState::<H>::build(&base);
     let (good, _) = batch_witness_of(&base, &imm, vec![insert(3)]).unwrap();
     assert_eq!(run(arm, &good).new_len, 16);
-    let (mut header, mut records, olds, mut engine) = regions(&good);
+    let (mut header, mut records, olds, mut engine) = regions::<H::Digest>(&good);
     let touched = u64::from_le_bytes(engine[8..16].try_into().unwrap());
     records.extend_from_slice(&workload::encode_records(
         &[Rec {
@@ -1753,9 +1873,10 @@ fn imm_batch_rejects_records_out_of_place<H: ImmHasher>(arm: Arm) {
 }
 
 #[test]
-fn imm_batch_rejects_records_out_of_place_with_both_hashes() {
+fn imm_batch_rejects_records_out_of_place_with_every_hash() {
     imm_batch_rejects_records_out_of_place::<Sha>(Arm::ImmBatchSha256);
     imm_batch_rejects_records_out_of_place::<Pos>(Arm::ImmBatchPoseidon2);
+    with_batch_only_hashes!(imm_batch_rejects_records_out_of_place);
 }
 
 /// Records against whatever earlier batches left: some change keys they added or changed.
@@ -1802,7 +1923,8 @@ fn imm_batches_chain<H: ImmHasher>(arm: Arm) {
     let base = point(arm, Workload::Mixed, 100, 0, 12, 1);
     let mut imm = ImmState::<H>::build(&base);
     let (mut known, mut random) = (Vec::new(), 11);
-    let mut root = H::export(&imm.map.root());
+    let root_of = |imm: &ImmState<H>| H::export(&imm.map.root()).as_ref().to_vec();
+    let mut root = root_of(&imm);
     for _ in 0..20 {
         let records = next_batch(&mut known, &mut random, 100);
         let (witness, sidecar) = batch_witness_of(&base, &imm, records.clone()).unwrap();
@@ -1811,7 +1933,7 @@ fn imm_batches_chain<H: ImmHasher>(arm: Arm) {
         assert_eq!(output.new_root, sidecar.expected_new_root.unwrap());
         root = output.new_root;
         imm.apply(&base, &records).unwrap();
-        assert_eq!(H::export(&imm.map.root()), root);
+        assert_eq!(root_of(&imm), root);
     }
 }
 
@@ -1819,7 +1941,7 @@ fn jmt_batches_chain<H: Hasher + JmtHasher, S: SimpleHasher>(stock: Arm, batch: 
     let base = point(batch, Workload::Mixed, 100, 0, 0, 1);
     let mut tree = State::<S>::build(7, 0, 84, 24).unwrap();
     let (mut known, mut random) = (Vec::new(), 11);
-    let mut root = tree.root.0;
+    let mut root = tree.root.0.to_vec();
     for _ in 0..20 {
         let records = next_batch(&mut known, &mut random, 100);
         let (witness, sidecar) =
@@ -1831,7 +1953,7 @@ fn jmt_batches_chain<H: Hasher + JmtHasher, S: SimpleHasher>(stock: Arm, batch: 
         assert_eq!(run(stock, &witness).new_root, output.new_root);
         root = output.new_root;
         tree.apply(&records).unwrap();
-        assert_eq!(tree.root.0, root);
+        assert_eq!(root, tree.root.0);
     }
 }
 
@@ -1839,6 +1961,7 @@ fn jmt_batches_chain<H: Hasher + JmtHasher, S: SimpleHasher>(stock: Arm, batch: 
 fn consecutive_batches_chain_their_roots() {
     imm_batches_chain::<Sha>(Arm::ImmBatchSha256);
     imm_batches_chain::<Pos>(Arm::ImmBatchPoseidon2);
+    with_batch_only_hashes!(imm_batches_chain);
     jmt_batches_chain::<Sha, sha2::Sha256>(Arm::JmtStockSha256, Arm::JmtBatchSha256);
     jmt_batches_chain::<Pos, PoseidonNode<Native>>(
         Arm::JmtStockPoseidon2Node,

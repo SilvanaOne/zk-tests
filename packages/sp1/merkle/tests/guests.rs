@@ -3,7 +3,7 @@
 
 use merkle_bench::{
     arm::Arm,
-    measure::{aligned, as_bytes},
+    measure::{aligned, as_bytes, public_value_blocks},
     point::{Point, RunMode, Workload},
     prepare::witness_for,
     software::take_counts,
@@ -11,9 +11,6 @@ use merkle_bench::{
 use merkle_map::record::Header;
 use sp1_core_executor::SyscallCode;
 use sp1_sdk::{LightProver, ProveRequest, Prover, ProverClient, ProvingKey, SP1Stdin};
-
-/// SP1 hashes the 152 bytes of public values with SHA-256 inside the guest: three blocks.
-const PUBLIC_VALUE_BLOCKS: u64 = 3;
 
 fn point(arm: Arm, workload: Workload, k: u32) -> Point {
     Point {
@@ -59,6 +56,9 @@ async fn every_guest_matches_its_engine_and_rejects_tampering() {
             take_counts();
             let expected = arm.native(as_bytes(&words));
             let counts = take_counts();
+            // SP1 hashes the public values with SHA-256 inside the guest.
+            let blocks = public_value_blocks(expected.as_bytes().len());
+            assert_eq!(expected.as_bytes().len(), 56 + 3 * arm.digest_bytes());
 
             let (public_values, report) = light.execute(arm.elf(), stdin(&witness)).await.unwrap();
             assert_eq!(report.exit_code, 0, "{}", this.run_id());
@@ -70,19 +70,25 @@ async fn every_guest_matches_its_engine_and_rejects_tampering() {
             );
             assert_eq!(
                 report.syscall_counts[SyscallCode::SHA_COMPRESS],
-                counts.sha_compress + PUBLIC_VALUE_BLOCKS,
+                counts.sha_compress + blocks,
                 "{}",
                 this.run_id()
             );
             assert_eq!(
                 report.syscall_counts[SyscallCode::SHA_EXTEND],
-                counts.sha_extend + PUBLIC_VALUE_BLOCKS,
+                counts.sha_extend + blocks,
                 "{}",
                 this.run_id()
             );
             assert_eq!(
                 report.syscall_counts[SyscallCode::POSEIDON2],
                 counts.poseidon2,
+                "{}",
+                this.run_id()
+            );
+            assert_eq!(
+                report.syscall_counts[SyscallCode::KECCAK_PERMUTE],
+                counts.keccak_permute,
                 "{}",
                 this.run_id()
             );
@@ -189,11 +195,13 @@ async fn stock_guests_reject_a_key_outside_the_proved_leaf() {
 }
 
 /// Memory that only a precompile writes passes execution and then gives a proof that fails
-/// verification, so these guests have to be proved, not only executed. See `ShaBackend::schedule`.
-/// Takes a few minutes.
+/// verification, so these guests have to be proved, not only executed. See `ShaBackend::schedule`,
+/// and the Keccak sponge, which stores every lane of its state before the first permutation. BLAKE3
+/// is proved for its plain RISC-V hashing, and the 64-byte baseline for the widest layout.
+/// Takes a quarter of an hour or more.
 #[tokio::test]
 #[ignore = "runs the real prover"]
-async fn guests_with_raw_sha256_calls_prove_and_verify() {
+async fn guests_with_raw_precompile_calls_prove_and_verify() {
     let client = ProverClient::from_env().await;
     for (arm, external_batch_hash) in [
         (Arm::ImmChainedSha256, false),
@@ -201,6 +209,11 @@ async fn guests_with_raw_sha256_calls_prove_and_verify() {
         (Arm::JmtStockSha256, false),
         (Arm::JmtBatchSha256, false),
         (Arm::ImmBatchPoseidon2, true),
+        (Arm::ImmBatchKeccak256, false),
+        (Arm::ImmBatchSha3_384, false),
+        (Arm::ImmBatchSha3_512, false),
+        (Arm::ImmBatchBlake3, false),
+        (Arm::ImmBatchBaseline64, false),
     ] {
         let this = Point {
             external_batch_hash,

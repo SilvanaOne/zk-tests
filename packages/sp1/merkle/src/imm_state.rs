@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use merkle_map::{
-    hash::{Digest, ImmHasher},
+    hash::ImmHasher,
     imm::{
         batch::{BlockHeader, TouchedLeaf},
         host::IndexedMerkleMap,
@@ -25,13 +25,13 @@ use crate::{
 };
 
 /// A built map, and the payloads behind its value hashes.
-pub struct ImmState<H> {
+pub struct ImmState<H: ImmHasher> {
     pub map: IndexedMerkleMap<H>,
-    pub payloads: HashMap<Digest, Vec<u8>>,
+    pub payloads: HashMap<H::Digest, Vec<u8>>,
     pub build_ms: f64,
 }
 
-fn key_of<H: ImmHasher>(sequential: bool, preimage: &[u8]) -> Digest {
+fn key_of<H: ImmHasher>(sequential: bool, preimage: &[u8]) -> H::Digest {
     if sequential {
         H::encode_sequence(u64::from_le_bytes(preimage.try_into().unwrap()))
     } else {
@@ -92,7 +92,11 @@ fn flags(point: &Point) -> u32 {
     flags
 }
 
-fn header<H: ImmHasher>(point: &Point, map: &IndexedMerkleMap<H>, records: u32) -> Header {
+fn header<H: ImmHasher>(
+    point: &Point,
+    map: &IndexedMerkleMap<H>,
+    records: u32,
+) -> Header<H::Digest> {
     Header {
         flags: flags(point),
         records,
@@ -110,9 +114,9 @@ fn header<H: ImmHasher>(point: &Point, map: &IndexedMerkleMap<H>, records: u32) 
 /// Applies one record to a working copy, returning the old payload for an update.
 fn apply_record<H: ImmHasher>(
     map: &mut IndexedMerkleMap<H>,
-    current: &mut HashMap<Digest, Vec<u8>>,
-    base: &HashMap<Digest, Vec<u8>>,
-    key: Digest,
+    current: &mut HashMap<H::Digest, Vec<u8>>,
+    base: &HashMap<H::Digest, Vec<u8>>,
+    key: H::Digest,
     record: &Rec,
 ) -> Result<Option<Vec<u8>>> {
     match record.op {
@@ -155,7 +159,7 @@ pub fn chained_witness_of<H: ImmHasher>(
 ) -> Result<(Vec<u8>, Sidecar)> {
     let (key_size, value_size) = (point.key_size as usize, point.value_size as usize);
     let sequential = sequential(point);
-    let keys: Vec<Digest> = records
+    let keys: Vec<H::Digest> = records
         .iter()
         .map(|record| key_of::<H>(sequential, &record.key))
         .collect();
@@ -169,7 +173,7 @@ pub fn chained_witness_of<H: ImmHasher>(
     let apply_ms = started.elapsed().as_secs_f64() * 1e3;
 
     let mut map = state.map.clone();
-    let mut current: HashMap<Digest, Vec<u8>> = HashMap::new();
+    let mut current: HashMap<H::Digest, Vec<u8>> = HashMap::new();
     let mut olds = Vec::new();
     let mut proofs = Vec::with_capacity(records.len());
     let started = Instant::now();
@@ -214,7 +218,7 @@ pub fn chained_witness_of<H: ImmHasher>(
     sidecar.state_build_ms = state.build_ms;
     sidecar.apply_ms = apply_ms;
     sidecar.witness_ms = witness_ms;
-    sidecar.expected_new_root = Some(H::export(&map.root()));
+    sidecar.expected_new_root = Some(H::export(&map.root()).as_ref().to_vec());
     Ok((witness, sidecar))
 }
 
@@ -234,13 +238,13 @@ pub fn batch_witness_of<H: ImmHasher>(
 ) -> Result<(Vec<u8>, Sidecar)> {
     let (key_size, value_size) = (point.key_size as usize, point.value_size as usize);
     let sequential = sequential(point);
-    let keys: Vec<Digest> = records
+    let keys: Vec<H::Digest> = records
         .iter()
         .map(|record| key_of::<H>(sequential, &record.key))
         .collect();
 
     let mut map = state.map.clone();
-    let mut current: HashMap<Digest, Vec<u8>> = HashMap::new();
+    let mut current: HashMap<H::Digest, Vec<u8>> = HashMap::new();
     let mut olds = Vec::new();
     let mut engine = Vec::new();
     let (mut apply_ms, mut witness_ms) = (0.0, 0.0);
@@ -285,7 +289,7 @@ pub fn batch_witness_of<H: ImmHasher>(
     sidecar.state_build_ms = state.build_ms;
     sidecar.apply_ms = apply_ms;
     sidecar.witness_ms = witness_ms;
-    sidecar.expected_new_root = Some(H::export(&map.root()));
+    sidecar.expected_new_root = Some(H::export(&map.root()).as_ref().to_vec());
     Ok((witness, sidecar))
 }
 
@@ -304,19 +308,19 @@ enum Target {
 #[allow(clippy::too_many_arguments)]
 fn block_witness<H: ImmHasher>(
     map: &IndexedMerkleMap<H>,
-    keys: &[Digest],
+    keys: &[H::Digest],
     records: &mut [Rec],
-    current: &HashMap<Digest, Vec<u8>>,
-    base: &HashMap<Digest, Vec<u8>>,
+    current: &HashMap<H::Digest, Vec<u8>>,
+    base: &HashMap<H::Digest, Vec<u8>>,
     value_size: usize,
     olds: &mut Vec<u8>,
     engine: &mut Vec<u8>,
 ) -> Result<()> {
     let n_old = map.length();
-    let mut new_keys: BTreeMap<Digest, usize> = BTreeMap::new();
+    let mut new_keys: BTreeMap<H::Digest, usize> = BTreeMap::new();
     let mut touched_set = BTreeSet::new();
     let mut targets = Vec::with_capacity(records.len());
-    let mut first_updates: HashMap<Digest, ()> = HashMap::new();
+    let mut first_updates: HashMap<H::Digest, ()> = HashMap::new();
 
     for (key, record) in keys.iter().zip(records.iter()) {
         let target = match record.op {
@@ -388,7 +392,7 @@ fn block_witness<H: ImmHasher>(
         siblings: siblings.len() as u64,
     };
     extend_raw(engine, core::slice::from_ref(&block));
-    let leaves: Vec<TouchedLeaf> = touched
+    let leaves: Vec<TouchedLeaf<H::Digest>> = touched
         .iter()
         .map(|index| TouchedLeaf {
             index: *index,
@@ -411,7 +415,7 @@ fn collect_siblings<H: ImmHasher>(
     index: u64,
     lo: usize,
     hi: usize,
-    out: &mut Vec<Digest>,
+    out: &mut Vec<H::Digest>,
 ) {
     let start = index << level;
     let end = start + (1u64 << level);

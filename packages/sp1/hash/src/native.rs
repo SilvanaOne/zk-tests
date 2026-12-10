@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use sha2::{Digest, Sha256};
-use sha3::Keccak256;
+use sha3::{Keccak256, Sha3_384, Sha3_512};
 use slop_algebra::{AbstractField, PrimeField32};
 use slop_symmetric::Permutation;
 use sp1_primitives::{SP1Field, SP1Perm, poseidon2_init};
@@ -31,6 +31,18 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
     Keccak256::digest(data).into()
+}
+
+pub fn sha3_384(data: &[u8]) -> [u8; 48] {
+    Sha3_384::digest(data).into()
+}
+
+pub fn sha3_512(data: &[u8]) -> [u8; 64] {
+    Sha3_512::digest(data).into()
+}
+
+pub fn blake3(data: &[u8]) -> [u8; 32] {
+    *::blake3::hash(data).as_bytes()
 }
 
 /// SP1's `Poseidon2ByteHash`, which only runs inside the zkVM: a length block, then the data as
@@ -88,6 +100,13 @@ pub fn accumulate(variant: Variant, data: &Dataset) -> Lanes {
                 element_lanes(&poseidon2_bytes(permutation, set))
             })
         }
+        Variant::Sha3_384 | Variant::Sha3_384Node => {
+            fold(data.sets(), |set| byte_lanes(&sha3_384(set)))
+        }
+        Variant::Sha3_512 | Variant::Sha3_512Node => {
+            fold(data.sets(), |set| byte_lanes(&sha3_512(set)))
+        }
+        Variant::Blake3 | Variant::Blake3Node => fold(data.sets(), |set| byte_lanes(&blake3(set))),
         Variant::Sha256Node => fold(nodes(&data.swapped), |message| word_lanes(&sha256(message))),
         Variant::Poseidon2Node => {
             let permutation = &*PERMUTATION;
@@ -133,10 +152,16 @@ fn baseline(data: &Dataset) -> Lanes {
     acc
 }
 
-/// Lanes of a byte digest, read little-endian as a Keccak state or a byte buffer would be.
-fn byte_lanes(digest: &[u8; 32]) -> Lanes {
-    let (words, _) = digest.as_chunks::<8>();
-    core::array::from_fn(|i| u64::from_le_bytes(words[i]))
+/// Lanes of a byte digest, read little-endian as a Keccak state or a byte buffer would be. A digest
+/// longer than 32 bytes is folded, lane `i` into lane `i % 4`, as the guests commit it.
+fn byte_lanes(digest: &[u8]) -> Lanes {
+    let (words, rest) = digest.as_chunks::<8>();
+    assert!(rest.is_empty() && words.len() >= 4);
+    let mut lanes = [0u64; 4];
+    for (i, word) in words.iter().enumerate() {
+        lanes[i % 4] ^= u64::from_le_bytes(*word);
+    }
+    lanes
 }
 
 /// Lanes of a SHA-256 digest held as its 8 state words.
@@ -176,6 +201,60 @@ mod tests {
         assert_eq!(
             hex(&keccak256(b"abc")),
             "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+    }
+
+    #[test]
+    fn sha3_known_answers() {
+        assert_eq!(
+            hex(&sha3_384(b"")),
+            "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+        );
+        assert_eq!(
+            hex(&sha3_384(b"abc")),
+            "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+        );
+        assert_eq!(
+            hex(&sha3_512(b"")),
+            "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+        );
+        assert_eq!(
+            hex(&sha3_512(b"abc")),
+            "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+        );
+    }
+
+    #[test]
+    fn blake3_known_answers() {
+        assert_eq!(
+            hex(&blake3(b"")),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(
+            hex(&blake3(b"abc")),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+    }
+
+    #[test]
+    fn long_digests_fold_into_four_lanes() {
+        let digest: [u8; 64] = core::array::from_fn(|i| i as u8);
+        let lanes = byte_lanes(&digest);
+        for (i, lane) in lanes.iter().enumerate() {
+            let low = u64::from_le_bytes(digest[8 * i..8 * i + 8].try_into().unwrap());
+            let high = u64::from_le_bytes(digest[8 * i + 32..8 * i + 40].try_into().unwrap());
+            assert_eq!(*lane, low ^ high);
+        }
+        // A 48-byte digest folds its last two lanes into the first two.
+        let lanes = byte_lanes(&digest[..48]);
+        assert_eq!(
+            lanes[2],
+            u64::from_le_bytes(digest[16..24].try_into().unwrap())
+        );
+        assert_eq!(
+            lanes[0],
+            u64::from_le_bytes(digest[..8].try_into().unwrap())
+                ^ u64::from_le_bytes(digest[32..40].try_into().unwrap())
         );
     }
 
@@ -243,10 +322,15 @@ mod tests {
         let data = Dataset::generate(10, 64, 1);
         let digest = sha256(&data.swapped);
         assert_eq!(accumulate(Variant::Sha256Node, &data), word_lanes(&digest));
-        // keccak256_node hashes the same bytes as keccak256.
-        assert_eq!(
-            accumulate(Variant::Keccak256Node, &data),
-            accumulate(Variant::Keccak256, &data)
-        );
+        // keccak256_node hashes the same bytes as keccak256, and so on for each raw node guest.
+        for (node, bytes, size) in [
+            (Variant::Keccak256Node, Variant::Keccak256, 64),
+            (Variant::Blake3Node, Variant::Blake3, 64),
+            (Variant::Sha3_384Node, Variant::Sha3_384, 96),
+            (Variant::Sha3_512Node, Variant::Sha3_512, 128),
+        ] {
+            let data = Dataset::generate(10, size, 3);
+            assert_eq!(accumulate(node, &data), accumulate(bytes, &data));
+        }
     }
 }

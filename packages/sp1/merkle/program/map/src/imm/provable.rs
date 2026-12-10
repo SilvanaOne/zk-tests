@@ -4,7 +4,7 @@
 use core::marker::PhantomData;
 
 use crate::{
-    hash::{Digest, ImmHasher},
+    hash::{ImmHasher, PodDigest},
     imm::types::{
         IndexedMerkleMapError, InsertWitness, Leaf, MembershipProof, MerkleProof,
         NonMembershipProof, UpdateWitness,
@@ -14,9 +14,15 @@ use crate::{
 pub struct ProvableIndexedMerkleMap<H>(PhantomData<H>);
 
 impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
+    const ZERO: H::Digest = <H::Digest as PodDigest>::ZERO;
+
     /// Hashes a leaf up to the internal root. Each bit of the index says which side it is on.
     #[inline(always)]
-    pub fn compute_root(leaf_hash: Digest, index: u64, proof: &MerkleProof) -> Digest {
+    pub fn compute_root(
+        leaf_hash: H::Digest,
+        index: u64,
+        proof: &MerkleProof<H::Digest>,
+    ) -> H::Digest {
         let mut current = leaf_hash;
         for (level, sibling) in proof.siblings.iter().enumerate() {
             current = if (index >> level) & 1 == 1 {
@@ -30,7 +36,11 @@ impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
 
     /// The same, where a subtree with nothing in it stays `EMPTY` without hashing.
     #[inline(always)]
-    fn compute_root_or_empty(start: Digest, index: u64, proof: &MerkleProof) -> Digest {
+    fn compute_root_or_empty(
+        start: H::Digest,
+        index: u64,
+        proof: &MerkleProof<H::Digest>,
+    ) -> H::Digest {
         let mut current = start;
         for (level, sibling) in proof.siblings.iter().enumerate() {
             current = if (index >> level) & 1 == 1 {
@@ -44,10 +54,10 @@ impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
 
     /// Checks that a key holds a value under the internal root.
     pub fn verify_membership_proof(
-        internal_root: &Digest,
-        proof: &MembershipProof,
-        key: &Digest,
-        value: &Digest,
+        internal_root: &H::Digest,
+        proof: &MembershipProof<H::Digest>,
+        key: &H::Digest,
+        value: &H::Digest,
         depth: usize,
     ) -> bool {
         proof.leaf.key == *key
@@ -60,14 +70,14 @@ impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
     /// Checks that a key is absent: a leaf in the tree has the largest key below it, and that leaf's
     /// next key is above it or the end of the list.
     pub fn verify_non_membership_proof(
-        internal_root: &Digest,
-        proof: &NonMembershipProof,
-        key: &Digest,
+        internal_root: &H::Digest,
+        proof: &NonMembershipProof<H::Digest>,
+        key: &H::Digest,
         depth: usize,
     ) -> bool {
         let low = &proof.low_leaf;
         *key > low.key
-            && (low.next_key == Digest::ZERO || *key < low.next_key)
+            && (low.next_key == Self::ZERO || *key < low.next_key)
             && proof.merkle_proof.siblings.len() == depth
             && Self::compute_root(low.hash::<H>(), proof.index, &proof.merkle_proof)
                 == *internal_root
@@ -75,13 +85,13 @@ impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
 
     /// Verifies an update and returns the new internal root.
     pub fn update(
-        internal_root: &Digest,
-        witness: &UpdateWitness,
-        key: &Digest,
-        old_value: &Digest,
-        new_value: &Digest,
+        internal_root: &H::Digest,
+        witness: &UpdateWitness<H::Digest>,
+        key: &H::Digest,
+        old_value: &H::Digest,
+        new_value: &H::Digest,
         depth: usize,
-    ) -> Result<Digest, IndexedMerkleMapError> {
+    ) -> Result<H::Digest, IndexedMerkleMapError> {
         let proof = &witness.membership_proof;
         if !Self::verify_membership_proof(internal_root, proof, key, old_value, depth) {
             return Err(IndexedMerkleMapError::InvalidProof);
@@ -103,13 +113,13 @@ impl<H: ImmHasher> ProvableIndexedMerkleMap<H> {
     /// Each step is tied to the last: the low leaf is in the tree, updating it gives an intermediate
     /// root, the slot is empty under that root, and the new leaf goes on the slot's own siblings.
     pub fn insert(
-        internal_root: &Digest,
+        internal_root: &H::Digest,
         length: u64,
-        witness: &InsertWitness,
-        key: &Digest,
-        value: &Digest,
+        witness: &InsertWitness<H::Digest>,
+        key: &H::Digest,
+        value: &H::Digest,
         depth: usize,
-    ) -> Result<Digest, IndexedMerkleMapError> {
+    ) -> Result<H::Digest, IndexedMerkleMapError> {
         if depth >= 64 || length >= 1u64 << depth {
             return Err(IndexedMerkleMapError::TreeFull);
         }

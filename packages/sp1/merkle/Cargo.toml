@@ -24,13 +24,16 @@ borsh = "1.6"
 clap = { version = "4.6.7", features = ["derive"] }
 comfy-table = "8.0.1"
 jmt = { version = "=0.12.0", default-features = false, features = ["std"] }
+# Keccak-f[1600] on the host, with the ARMv8 SHA-3 instructions where the CPU has them.
+keccak = "0.2.2"
 libc = "0.2"
 merkle-map = { path = "program/map" }
 rand = { version = "0.10.3", features = ["chacha"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# jmt implements its hasher trait for digest 0.10. `compress` gives the host hardware SHA-256 blocks.
-sha2 = { version = "=0.10.9", features = ["compress"] }
+# jmt implements its hasher trait for digest 0.10. `compress` gives the host SHA-256 blocks, and
+# `asm` the ARMv8 SHA-2 instructions: without it, sha2 0.10 computes them in software on aarch64.
+sha2 = { version = "=0.10.9", features = ["compress", "asm"] }
 slop-algebra = "=6.10.0"
 slop-symmetric = "=6.10.0"
 sp1-core-executor = "=6.10.0"
@@ -40,8 +43,11 @@ sysinfo = "0.40.1"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
+# Reference BLAKE3 and SHA-3, to check the map's own implementations against.
+blake3 = "1.8.9"
 # The crate the indexed map was adapted from, to check it still builds the same trees with SHA-256.
 indexed-merkle-map = { git = "https://github.com/SilvanaOne/silvana", rev = "ee8a98644f137e4d26c04e6565a019906a66983c" }
+sha3 = "0.12.0"
 
 [build-dependencies]
 sp1-build = "=6.10.0"

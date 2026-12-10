@@ -4,6 +4,9 @@
 //! are not byte streams: a raw SHA-256 node reuses one message schedule, and a Poseidon2 node is one
 //! permutation of 16 field elements. Each profile runs on a backend: the precompiles in a guest, and
 //! software that counts the same calls on the host.
+//!
+//! Digests are 32 bytes, except in the indexed map with SHA3-384 and SHA3-512 and their baselines,
+//! whose digests are 48 and 64 bytes. The Jellyfish tree is 32 bytes throughout, because `jmt` is.
 
 use core::{marker::PhantomData, mem::MaybeUninit};
 
@@ -11,83 +14,203 @@ use sha2::Digest as _;
 
 use crate::record::Record;
 
-/// A 32-byte digest in the hash's native words, aligned so it moves with 64-bit loads and stores.
+pub mod blake3;
+pub mod keccak;
+pub mod nohash;
+
+pub use self::{
+    blake3::{Blake3, Blake3Backend},
+    keccak::{Keccak256, KeccakBackend, KeccakSponge, Sha3_384, Sha3_512},
+    nohash::NoHash,
+};
+
+/// A digest in the hash's native words, aligned so it moves with 64-bit loads and stores. `W` is the
+/// number of 32-bit words: 8 for a 32-byte digest, 12 for 48 bytes and 16 for 64.
 ///
 /// SHA-256 holds big-endian words, so word order is byte order. Poseidon2 holds 8 canonical KoalaBear
-/// elements.
+/// elements. The Keccak family, BLAKE3 and the baseline hold little-endian words, so a digest's bytes
+/// in memory are its canonical bytes.
 #[repr(C, align(8))]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
-pub struct Digest(pub [u32; 8]);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Digest<const W: usize = 8>(pub [u32; W]);
 
-impl Digest {
+impl<const W: usize> Digest<W> {
     /// The smallest key, and the end-of-list marker in the indexed map.
-    pub const ZERO: Self = Self([0; 8]);
+    pub const ZERO: Self = Self([0; W]);
 }
 
-impl borsh::BorshSerialize for Digest {
-    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        // SAFETY: a digest is 32 bytes with no padding.
-        let bytes = unsafe { &*(self as *const Self).cast::<[u8; 32]>() };
-        writer.write_all(bytes)
+impl<const W: usize> Default for Digest<W> {
+    fn default() -> Self {
+        Self::ZERO
     }
 }
 
-impl borsh::BorshDeserialize for Digest {
-    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut digest = MaybeUninit::<Self>::uninit();
-        // SAFETY: the buffer is 32 bytes, zeroed or not, and any 32 bytes are a valid digest.
-        unsafe {
-            let bytes = &mut *digest.as_mut_ptr().cast::<MaybeUninit<[u8; 32]>>();
-            let bytes = bytes.write([0; 32]);
-            reader.read_exact(bytes)?;
-            Ok(digest.assume_init())
+/// A digest width the maps can be generic over: `Digest<8>`, `Digest<12>` or `Digest<16>`.
+///
+/// # Safety
+/// The type must be exactly `WORDS` 32-bit words, 8-aligned and without padding, and every bit
+/// pattern must be a valid value, so a witness can hold it in place and it can be read as lanes.
+pub unsafe trait PodDigest:
+    Copy
+    + Default
+    + Eq
+    + Ord
+    + core::hash::Hash
+    + core::fmt::Debug
+    + borsh::BorshSerialize
+    + borsh::BorshDeserialize
+    + Send
+    + Sync
+    + 'static
+{
+    /// The canonical bytes: `[u8; 32]`, `[u8; 48]` or `[u8; 64]`.
+    type Bytes: Copy + Eq + core::fmt::Debug + AsRef<[u8]> + AsMut<[u8]> + Send + Sync + 'static;
+    const WORDS: usize;
+    const BYTES: usize;
+    const ZERO: Self;
+    const ZERO_BYTES: Self::Bytes;
+
+    fn words(&self) -> &[u32];
+    fn words_mut(&mut self) -> &mut [u32];
+    /// The words as 64-bit lanes, two words to a lane, low word first.
+    fn lanes(&self) -> &[u64];
+    fn lanes_mut(&mut self) -> &mut [u64];
+    /// The bytes as they lie in memory: the words, little-endian.
+    fn to_le_bytes(&self) -> Self::Bytes;
+    /// The inverse of `to_le_bytes`.
+    fn from_le_bytes(bytes: &Self::Bytes) -> Self;
+}
+
+#[cfg(target_endian = "big")]
+compile_error!("witnesses hold digests as little-endian words");
+
+/// The canonical bytes of a hash's digests.
+pub type Bytes<H> = <<H as Hasher>::Digest as PodDigest>::Bytes;
+
+macro_rules! digest_width {
+    ($($words:literal => $bytes:literal),*) => {$(
+        const _: () = assert!(
+            size_of::<Digest<$words>>() == $bytes
+                && align_of::<Digest<$words>>() == 8
+                && $words % 2 == 0
+        );
+
+        // SAFETY: an even number of `u32`s under `repr(C, align(8))` has no padding, and any bits are
+        // valid words.
+        unsafe impl PodDigest for Digest<$words> {
+            type Bytes = [u8; $bytes];
+            const WORDS: usize = $words;
+            const BYTES: usize = $bytes;
+            const ZERO: Self = Self([0; $words]);
+            const ZERO_BYTES: [u8; $bytes] = [0; $bytes];
+
+            #[inline(always)]
+            fn words(&self) -> &[u32] {
+                &self.0
+            }
+
+            #[inline(always)]
+            fn words_mut(&mut self) -> &mut [u32] {
+                &mut self.0
+            }
+
+            #[inline(always)]
+            fn lanes(&self) -> &[u64] {
+                // SAFETY: the digest is 8-aligned and exactly this many lanes long.
+                unsafe { &*(self as *const Self).cast::<[u64; $words / 2]>() }
+            }
+
+            #[inline(always)]
+            fn lanes_mut(&mut self) -> &mut [u64] {
+                // SAFETY: as in `lanes`.
+                unsafe { &mut *(self as *mut Self).cast::<[u64; $words / 2]>() }
+            }
+
+            #[inline(always)]
+            fn to_le_bytes(&self) -> [u8; $bytes] {
+                // SAFETY: the digest is exactly these bytes.
+                unsafe { (self as *const Self).cast::<[u8; $bytes]>().read() }
+            }
+
+            #[inline(always)]
+            fn from_le_bytes(bytes: &[u8; $bytes]) -> Self {
+                // SAFETY: any bytes are a valid digest. Bytes need not be 8-aligned.
+                unsafe { (bytes as *const [u8; $bytes]).cast::<Self>().read_unaligned() }
+            }
         }
-    }
+
+        impl borsh::BorshSerialize for Digest<$words> {
+            fn serialize<Wr: borsh::io::Write>(&self, writer: &mut Wr) -> borsh::io::Result<()> {
+                // SAFETY: a digest is exactly these bytes, with no padding.
+                let bytes = unsafe { &*(self as *const Self).cast::<[u8; $bytes]>() };
+                writer.write_all(bytes)
+            }
+        }
+
+        impl borsh::BorshDeserialize for Digest<$words> {
+            fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+                let mut digest = MaybeUninit::<Self>::uninit();
+                // SAFETY: the buffer is the digest's bytes, zeroed or not, and any bytes are a valid
+                // digest.
+                unsafe {
+                    let bytes = &mut *digest.as_mut_ptr().cast::<MaybeUninit<[u8; $bytes]>>();
+                    let bytes = bytes.write([0; $bytes]);
+                    reader.read_exact(bytes)?;
+                    Ok(digest.assume_init())
+                }
+            }
+        }
+    )*};
 }
+
+digest_width!(8 => 32, 12 => 48, 16 => 64);
 
 /// What every map needs from a hash.
 pub trait Hasher {
+    /// The digest, of the width this hash gives.
+    type Digest: PodDigest;
     /// Goes into the public values, so a verifier can tell which hash a root belongs to.
     const ID: u8;
     /// The hash of arbitrary bytes.
-    fn bytes(data: &[u8]) -> Digest;
+    fn bytes(data: &[u8]) -> Self::Digest;
     /// One step of the batch commitment, which binds the operation and order of every record.
-    fn chain(prev: &Digest, tag: u32, key: &Digest, arg: &Digest) -> Digest;
+    fn chain(prev: &Self::Digest, tag: u32, key: &Self::Digest, arg: &Self::Digest)
+    -> Self::Digest;
     /// The batch commitment step a verifier outside the proof can recompute from the record alone.
     /// The same as `chain` unless the hash has no external verifier.
     fn chain_external(
-        prev: &Digest,
+        prev: &Self::Digest,
         tag: u32,
-        key: &Digest,
-        arg: &Digest,
+        key: &Self::Digest,
+        arg: &Self::Digest,
         _record: &Record,
-    ) -> Digest {
+    ) -> Self::Digest {
         Self::chain(prev, tag, key, arg)
     }
     /// The canonical bytes of a digest.
-    fn export(digest: &Digest) -> [u8; 32];
+    fn export(digest: &Self::Digest) -> <Self::Digest as PodDigest>::Bytes;
     /// The bytes of a commitment built with `chain_external`.
-    fn export_external(digest: &Digest) -> [u8; 32] {
+    fn export_external(digest: &Self::Digest) -> <Self::Digest as PodDigest>::Bytes {
         Self::export(digest)
     }
     /// The inverse of `export`. Does not check that the bytes are canonical.
-    fn import(bytes: &[u8; 32]) -> Digest;
+    fn import(bytes: &<Self::Digest as PodDigest>::Bytes) -> Self::Digest;
 }
 
 /// The indexed map's tree operations.
 pub trait ImmHasher: Hasher {
     /// An absent node. Two absent children give an absent parent, without hashing.
-    const EMPTY: Digest;
-    fn node(left: &Digest, right: &Digest) -> Digest;
-    fn leaf(key: &Digest, value: &Digest, next_key: &Digest) -> Digest;
+    const EMPTY: Self::Digest;
+    fn node(left: &Self::Digest, right: &Self::Digest) -> Self::Digest;
+    fn leaf(key: &Self::Digest, value: &Self::Digest, next_key: &Self::Digest) -> Self::Digest;
     /// Binds the number of leaves into the root.
-    fn bind(internal_root: &Digest, length: u64) -> Digest;
+    fn bind(internal_root: &Self::Digest, length: u64) -> Self::Digest;
     /// A key from a sequence number, for append-only sets whose keys are not hashed.
-    fn encode_sequence(sequence: u64) -> Digest;
+    fn encode_sequence(sequence: u64) -> Self::Digest;
 
     /// `node`, except that two absent children stay absent.
     #[inline(always)]
-    fn node_or_empty(left: &Digest, right: &Digest) -> Digest {
+    fn node_or_empty(left: &Self::Digest, right: &Self::Digest) -> Self::Digest {
         if *left == Self::EMPTY && *right == Self::EMPTY {
             Self::EMPTY
         } else {
@@ -97,7 +220,7 @@ pub trait ImmHasher: Hasher {
 }
 
 /// The Jellyfish tree's operations, which must give the same roots as `jmt` with the same hash.
-pub trait JmtHasher: Hasher {
+pub trait JmtHasher: Hasher<Digest = Digest> {
     /// An empty subtree.
     const PLACEHOLDER: Digest;
     fn internal(left: &Digest, right: &Digest) -> Digest;
@@ -133,6 +256,9 @@ pub trait ShaBackend {
 /// The Poseidon2 state, laid out as the precompile expects it.
 #[repr(C, align(8))]
 pub struct PermState(pub [u32; 16]);
+
+// `Poseidon2` writes two 32-byte digests over a state.
+const _: () = assert!(size_of::<PermState>() == 2 * size_of::<Digest>());
 
 /// The Poseidon2 permutation.
 pub trait PermBackend {
@@ -271,6 +397,7 @@ fn sha_chain<B: ShaBackend>(prev: &Digest, tag: u32, key: &Digest, arg: &Digest)
 pub struct Sha256Raw<B>(PhantomData<B>);
 
 impl<B: ShaBackend> Hasher for Sha256Raw<B> {
+    type Digest = Digest;
     const ID: u8 = 2;
 
     fn bytes(data: &[u8]) -> Digest {
@@ -485,6 +612,7 @@ impl<B: ShaBackend> Sha2Crate<B> {
 }
 
 impl<B: ShaBackend> Hasher for Sha2Crate<B> {
+    type Digest = Digest;
     const ID: u8 = 1;
 
     fn bytes(data: &[u8]) -> Digest {
@@ -625,6 +753,7 @@ impl<B: PermBackend> Poseidon2<B> {
 }
 
 impl<B: PermBackend + ShaBackend> Hasher for Poseidon2<B> {
+    type Digest = Digest;
     const ID: u8 = 3;
 
     fn bytes(data: &[u8]) -> Digest {
