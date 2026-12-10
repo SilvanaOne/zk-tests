@@ -143,8 +143,8 @@ impl Scratch {
         paths
     }
 
-    // A tree with something of every kind: a run removes BUILD_DIRS and OLD_LOGS, and keeps OLD_KEPT
-    // and the rest
+    // A tree with something of every kind: a full run removes BUILD_DIRS and OLD_LOGS (a --fast one
+    // keeps js/node_modules), and keeps OLD_KEPT and the rest
     fn project_tree(&self) {
         for path in [
             "js/package.json",
@@ -171,6 +171,14 @@ impl Scratch {
             self.tree("js/node_modules/out.js"),
         )
         .unwrap();
+    }
+
+    // Found only by walking into a node_modules with no package.json beside it, which --fast
+    // never does: a target and an old log
+    fn inside_node_modules(&self) {
+        put(&self.tree("lone/node_modules/native/Cargo.toml"));
+        put(&self.tree("lone/node_modules/native/target/x.o"));
+        put_old(&self.tree("lone/node_modules/pkg/logs/devnet/old.2026-01-01"));
     }
 
     fn assert_planned_items_gone(&self) {
@@ -320,10 +328,22 @@ fn bad_arguments_exit_2_and_touch_nothing() {
     let scratch = Scratch::new("bad-arguments");
     scratch.project_tree();
     let before = scratch.listing();
-    for bad in ["--bogus", "somepath", "--dryrun", "-ny", ""] {
-        let output = scratch.mclean().arg(bad).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{bad:?}");
-        assert!(output.stdout.is_empty(), "{bad:?}");
+    // The last: a typo after flags that would remove without asking still starts nothing
+    let bad: [&[&str]; 9] = [
+        &["--bogus"],
+        &["somepath"],
+        &["--dryrun"],
+        &["-ny"],
+        &[""],
+        &["-f"],
+        &["--fast=1"],
+        &["--Fast"],
+        &["-y", "--fast", "somepath"],
+    ];
+    for args in bad {
+        let output = scratch.mclean().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
         assert_has(&text(&output.stderr), "Usage: mclean");
     }
     assert_eq!(scratch.listing(), before);
@@ -335,13 +355,33 @@ fn version_and_help_run_nothing() {
     let scratch = Scratch::new("version");
     scratch.project_tree();
     let before = scratch.listing();
-    let output = scratch.mclean().arg("--version").output().unwrap();
-    assert!(output.status.success());
     let version = format!("mclean {}\n", env!("CARGO_PKG_VERSION"));
-    assert_eq!(text(&output.stdout), version);
+    for args in [&["--version"][..], &["--fast", "-V"]] {
+        let output = scratch.mclean().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(text(&output.stdout), version, "{args:?}");
+    }
     let output = scratch.mclean().arg("-h").output().unwrap();
     assert!(output.status.success());
     assert_has(&text(&output.stdout), "Usage: mclean");
+    let output = scratch
+        .mclean()
+        .args(["--fast", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = text(&output.stdout);
+    assert_has(
+        &stdout,
+        "Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]\n",
+    );
+    assert_has(
+        &stdout,
+        concat!(
+            "      --fast     Keep node_modules unscanned, ",
+            "except in a .next, target or log folder it cleans\n"
+        ),
+    );
     assert_eq!(scratch.listing(), before);
     assert!(scratch.calls().is_empty());
 }
@@ -387,6 +427,7 @@ fn a_dry_run_wins_over_yes_and_only_reads() {
         assert_has(&stdout, &line);
     }
     assert_lacks(&stdout, "Proceed?");
+    assert_lacks(&stdout, "--fast");
 }
 
 #[test]
@@ -400,6 +441,9 @@ fn declining_removes_nothing() {
         assert_has(&text(&output.stdout), "Proceed? [y/N] ");
         assert_has(&text(&output.stdout), "Aborted: nothing was removed.");
     }
+    let output = answering(scratch.mclean().arg("--fast"), "n\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert_has(&text(&output.stdout), "Aborted: nothing was removed.");
     // EOF
     let output = scratch.mclean().output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -444,6 +488,7 @@ fn assert_a_confirmed_run(scratch: &Scratch, output: &Output) {
     ] {
         assert_has(&stdout, line);
     }
+    assert_lacks(&stdout, "--fast");
 }
 
 #[test]
@@ -468,6 +513,196 @@ fn yes_needs_no_answer() {
         .unwrap();
     assert_a_confirmed_run(&scratch, &output);
     assert_lacks(&text(&output.stdout), "Proceed?");
+}
+
+#[test]
+fn a_fast_dry_run_plans_all_but_node_modules() {
+    let scratch = Scratch::new("fast-dry-run");
+    scratch.project_tree();
+    scratch.inside_node_modules();
+    let before = scratch.listing();
+    // Without --fast the walk goes into lone/node_modules and finds its target
+    let output = scratch.mclean().arg("-n").output().unwrap();
+    assert!(output.status.success());
+    let lone = scratch.tree("lone/node_modules/native/target");
+    assert_has(
+        &text(&output.stdout),
+        &format!("Remove target: {}", lone.display()),
+    );
+
+    let output = scratch
+        .mclean()
+        .args(["--fast", "--dry-run", "--yes"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(scratch.listing(), before);
+    assert_eq!(
+        scratch.calls(),
+        [INSPECT, SYSTEM_DF, LIST, INSPECT, SYSTEM_DF, LIST]
+    );
+    let stdout = text(&output.stdout);
+    for line in [
+        format!(
+            "mclean v{} (dry run, nothing will be removed; --fast, keeps node_modules): scanning {}\n",
+            env!("CARGO_PKG_VERSION"),
+            scratch.root.join("tree").display()
+        ),
+        format!("Remove target: {}", scratch.tree("rs/target").display()),
+        format!("Remove .next: {}", scratch.tree("js/.next").display()),
+        "Keep 2 node_modules (--fast: not scanned)\n".to_string(),
+        "To remove: 2 directories (".to_string(),
+        "and 5 files in log folders (20.00 KiB), ".to_string(),
+        "Dry run: nothing was removed.".to_string(),
+    ] {
+        assert_has(&stdout, &line);
+    }
+    // After the Remove lines, before the total
+    let keep = stdout.find("\nKeep 2 node_modules").unwrap();
+    assert!(stdout.rfind("\nRemove ").unwrap() < keep);
+    assert!(keep < stdout.find("\nTo remove: ").unwrap());
+    assert_lacks(&stdout, "Remove node_modules");
+    assert_lacks(&stdout, "lone/node_modules");
+    let stderr = text(&output.stderr);
+    assert_has(&stderr, "Sizing target: ");
+    assert_lacks(&stderr, "Sizing node_modules");
+}
+
+#[test]
+fn fast_removes_all_but_node_modules_and_prunes_in_order() {
+    let scratch = Scratch::new("fast-yes");
+    scratch.project_tree();
+    scratch.inside_node_modules();
+    // js/node_modules stays, so the free space moves when rs/target goes
+    let output = scratch
+        .mclean()
+        .args(["-y", "--fast"])
+        .env("FAKE_DF_MARK", scratch.tree("rs/target"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    for path in ["js/.next", "rs/target"].iter().chain(OLD_LOGS) {
+        assert!(!scratch.tree(path).exists(), "{path} is still there");
+    }
+    scratch.assert_the_rest_stays();
+    for path in [
+        "js/node_modules/a/index.js",
+        "lone/node_modules/native/target/x.o",
+        "lone/node_modules/pkg/logs/devnet/old.2026-01-01",
+    ] {
+        assert!(scratch.tree(path).exists(), "{path} was removed");
+    }
+    assert!(scratch.tree("js/node_modules/out.js").is_symlink());
+    assert_eq!(
+        scratch.calls(),
+        [
+            INSPECT,
+            SYSTEM_DF,
+            LIST,
+            DF,
+            SYSTEM_PRUNE,
+            BUILDER_PRUNE,
+            DF
+        ]
+    );
+    let stdout = text(&output.stdout);
+    for line in [
+        "(--yes, removes without asking; --fast, keeps node_modules): scanning ",
+        "Keep 2 node_modules (--fast: not scanned)\n",
+        "Node.js modules removed: none (--fast keeps them)\n",
+        "Rust target directories removed: 1 (",
+        "Next.js .next directories removed: 1 (",
+        "Old files in log folders removed: 5 (",
+        "Docker reclaimed: 1.2GB",
+        "Cleanup completed successfully!",
+        "Free space: 1.00 MiB before, 2.00 MiB after (gained 1.00 MiB)",
+    ] {
+        assert_has(&stdout, line);
+    }
+    assert_lacks(&stdout, "Removing node_modules");
+    // The tally it replaces would read as none found
+    assert_lacks(&stdout, "Node.js modules removed: 0");
+    assert_lacks(&stdout, "Proceed?");
+}
+
+#[test]
+fn fast_with_only_node_modules_and_docker_down_has_nothing_to_clean() {
+    let scratch = Scratch::new("fast-nothing");
+    put(&scratch.tree("js/package.json"));
+    put(&scratch.tree("js/node_modules/a.js"));
+    // Without -y a plan would stop at the prompt; with it, a planned node_modules would go
+    for args in [&["--fast"][..], &["--fast", "-y"]] {
+        let output = scratch
+            .mclean()
+            .args(args)
+            .env("FAKE_SYSTEM_DF_FAILS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let stdout = text(&output.stdout);
+        for line in [
+            "Keep 1 node_modules (--fast: not scanned)\n",
+            "To remove: 0 directories (0 B) and 0 files in log folders (0 B), 0 B in total\n",
+            "Nothing to clean.\n",
+        ] {
+            assert_has(&stdout, line);
+        }
+        assert_lacks(&stdout, "Proceed?");
+        assert!(scratch.tree("js/node_modules/a.js").exists(), "{args:?}");
+    }
+    assert_eq!(
+        scratch.calls(),
+        [INSPECT, SYSTEM_DF, LIST, INSPECT, SYSTEM_DF, LIST]
+    );
+}
+
+#[test]
+fn fast_from_inside_a_node_modules_scans_nothing() {
+    let scratch = Scratch::new("fast-inside");
+    put(&scratch.tree("js/package.json"));
+    put(&scratch.tree("js/node_modules/pkg/package.json"));
+    put(&scratch.tree("js/node_modules/pkg/.next/x"));
+    fs::remove_file(scratch.root.join("bin/docker")).unwrap();
+    let before = scratch.listing();
+    let modules = scratch.tree("js/node_modules");
+    let pkg = scratch.tree("js/node_modules/pkg");
+    // Without --fast a run from there plans pkg/.next, and keeps nothing
+    let output = scratch
+        .mclean()
+        .current_dir(&modules)
+        .arg("-n")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = text(&output.stdout);
+    let next = format!("Remove .next: {}", pkg.join(".next").display());
+    assert_has(&stdout, &next);
+    assert_lacks(&stdout, "--fast");
+    assert_lacks(&stdout, "Keep ");
+
+    // From the node_modules itself, removing, and from deeper inside
+    let runs: [(&Path, &[&str]); 2] = [(&modules, &["--fast", "-y"]), (&pkg, &["--fast", "-n"])];
+    for (start, args) in runs {
+        let output = scratch
+            .mclean()
+            .current_dir(start)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let stdout = text(&output.stdout);
+        let kept = format!(
+            "Keep {}: it is part of a node_modules (--fast: not scanned)\n",
+            start.display()
+        );
+        assert_has(&stdout, &kept);
+        assert_has(&stdout, "Nothing to clean.\n");
+        assert_lacks(&stdout, "Keep 0 node_modules");
+    }
+    assert_eq!(scratch.listing(), before);
+    assert_eq!(scratch.calls(), [LIST, LIST, LIST]);
 }
 
 // A run with clones of one seed in a target, each counting in full. They cost almost no disk, so a
@@ -699,6 +934,12 @@ fn an_empty_tree_without_docker_has_nothing_to_clean() {
     assert_has(&stdout, "Nothing to clean.");
     assert_has(&stdout, "may still hold deleted files");
     assert_lacks(&stdout, "Proceed?");
+    // --fast still says what it keeps: none here
+    let output = scratch.mclean().arg("--fast").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert_has(&stdout, "Keep 0 node_modules (--fast: not scanned)\n");
+    assert_has(&stdout, "Nothing to clean.");
 }
 
 #[test]

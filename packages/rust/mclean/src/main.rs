@@ -47,12 +47,12 @@ const THIN_LIMIT: Duration = Duration::from_mins(5);
 const GRACE: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "\
-Usage: mclean [-n | --dry-run] [-y | --yes]
+Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]
 
 Scans the current directory and everything below it, prints what it would do, and asks first.
 In this order, it:
-  removes build directories: node_modules and .next next to a package.json, target next to a
-  Cargo.toml
+  removes build directories: node_modules (not with --fast) and .next next to a package.json,
+  target next to a Cargo.toml
   removes every regular file older than 30 days (last modified), whatever its name, at any depth,
   in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and FIFOs stay
   on macOS, once 1 GiB or more was removed from the startup volume, thins local Time Machine
@@ -65,12 +65,13 @@ Sizes are allocated blocks at scan time, a hard-linked file once, only when all 
 removed. An APFS clone counts in full, as in du, though it shares its blocks, so the space freed
 can be a few percent less; the free space line shows the real gain.
 Symbolic links are never followed. The scan skips .git directories and other volumes mounted
-below it; a build directory is removed whole, with any .git inside it.
+below it; a build directory is removed whole, with any .git or node_modules inside it.
 Run it at or above a logs directory: from inside logs/devnet it finds none of those files.
 
 Options:
   -n, --dry-run  Print the plan and exit; remove nothing (wins over --yes)
   -y, --yes      Do all of it without asking
+      --fast     Keep node_modules unscanned, except in a .next, target or log folder it cleans
   -h, --help     Print this help
   -V, --version  Print the version
 
@@ -80,7 +81,7 @@ yes, or the current directory cannot be read; 2 bad arguments.
 
 #[derive(Debug, PartialEq)]
 enum Mode {
-    Clean(Confirm),
+    Clean(Confirm, Modules),
     Help,
     Version,
 }
@@ -91,6 +92,16 @@ enum Confirm {
     DryRun,
     Ask,
     Yes,
+}
+
+// What a run does with node_modules. --fast keeps every one the walk meets, unscanned: sizing
+// their many small files is most of a scan, and removing them costs a reinstall. A .next or
+// target it removes, or a log folder it cleans, goes by its own rule, node_modules inside too.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Modules {
+    #[default]
+    Remove,
+    Keep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +142,10 @@ struct Plan {
     logs: Vec<LogFolder>,
     shared: SharedInodes,
     warnings: u32,
+    // With Modules::Keep (--fast) the walk enters no node_modules; kept_modules counts those it
+    // met, none of them sized
+    modules: Modules,
+    kept_modules: u32,
 }
 
 // Files with more than one hard link met while sizing the plan, by (device, inode)
@@ -243,8 +258,8 @@ impl Outcome {
 
 fn main() -> ExitCode {
     // Arguments first: a typo or a path exits 2 before anything is read
-    let confirm = match parse_args(std::env::args_os().skip(1)) {
-        Ok(Mode::Clean(confirm)) => confirm,
+    let (confirm, modules) = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Mode::Clean(confirm, modules)) => (confirm, modules),
         Ok(Mode::Help) => {
             out!("mclean {VERSION}");
             let _ = write!(io::stdout(), "{USAGE}");
@@ -273,12 +288,20 @@ fn main() -> ExitCode {
         Confirm::Ask => "asks before removing",
         Confirm::Yes => "--yes, removes without asking",
     };
-    out!("mclean v{VERSION} ({mode}): scanning {}", start.display());
+    // Said before the scan, so a plan without node_modules lines cannot read as none found
+    let fast = match modules {
+        Modules::Remove => "",
+        Modules::Keep => "; --fast, keeps node_modules",
+    };
+    out!(
+        "mclean v{VERSION} ({mode}{fast}): scanning {}",
+        start.display()
+    );
 
     // Scan: read-only, builds the plan. The files print first: a hung docker cannot hide them.
     let macos = cfg!(target_os = "macos");
     let cutoff = log_cutoff(SystemTime::now());
-    let plan = plan_cleanup(&start, cutoff);
+    let plan = plan_cleanup(&start, cutoff, modules);
     print_file_plan(&plan);
     out!("Checking Docker and local snapshots...");
     let docker = docker_preview();
@@ -315,7 +338,7 @@ fn main() -> ExitCode {
     let free_before = macos.then(free_space);
     let mut outcome = execute(&plan);
     outcome.warnings += plan.warnings + u32::from(matches!(snapshots, Some(Err(_))));
-    print_removals(&outcome);
+    print_removals(&outcome, &plan);
     let left = if thin_here && outcome.removed_bytes() >= THIN_MIN_BYTES {
         thin_snapshots(&mut outcome)
     } else {
@@ -354,28 +377,32 @@ fn main() -> ExitCode {
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> {
     let mut dry_run = false;
     let mut yes = false;
+    let mut fast = false;
     let mut help = false;
     let mut version = false;
     for arg in args {
         match arg.to_str() {
             Some("-n" | "--dry-run") => dry_run = true,
             Some("-y" | "--yes") => yes = true,
+            // No -f: in rm and git clean it means force
+            Some("--fast") => fast = true,
             Some("-h" | "--help") => help = true,
             Some("-V" | "--version") => version = true,
             _ => return Err(format!("unknown argument '{}'", arg.display())),
         }
     }
-    // --help, then --version, win over a run; --dry-run wins over --yes
+    let modules = if fast { Modules::Keep } else { Modules::Remove };
+    // --help, then --version, win over a run; --dry-run wins over --yes; --fast goes with each
     let mode = if help {
         Mode::Help
     } else if version {
         Mode::Version
     } else if dry_run {
-        Mode::Clean(Confirm::DryRun)
+        Mode::Clean(Confirm::DryRun, modules)
     } else if yes {
-        Mode::Clean(Confirm::Yes)
+        Mode::Clean(Confirm::Yes, modules)
     } else {
-        Mode::Clean(Confirm::Ask)
+        Mode::Clean(Confirm::Ask, modules)
     };
     Ok(mode)
 }
@@ -395,6 +422,14 @@ fn scan_directory(dir: &Path, cutoff: SystemTime, plan: &mut Plan) {
     for entry in &entries {
         // file_type() does not follow symlinks: a linked directory is never entered or removed
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // --fast keeps every node_modules the walk meets, with or without a package.json, and never
+        // opens one, so nothing below one is found. The checks below guard what is entered or
+        // removed: a kept one on another volume, gone since the listing, or that cannot be stat'ed
+        // needs no warning.
+        if plan.modules == Modules::Keep && entry.file_name() == "node_modules" {
+            plan.kept_modules += 1;
             continue;
         }
         let path = entry.path();
@@ -636,12 +671,19 @@ fn settle_shared(plan: &mut Plan) {
     }
 }
 
-// Scans start and sizes what it plans to remove
-fn plan_cleanup(start: &Path, cutoff: SystemTime) -> Plan {
+// Scans start and sizes what it plans to remove. With Modules::Keep (--fast) the walk enters no
+// node_modules; a .next or target is still sized and removed whole, and the log folders never see
+// the flag, so their rule stays age only.
+fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules) -> Plan {
     let mut plan = Plan {
         start: start.to_path_buf(),
+        modules,
         ..Plan::default()
     };
+    // A start inside a node_modules is all node_modules: --fast reads nothing below it
+    if modules == Modules::Keep && in_node_modules(start) {
+        return plan;
+    }
     match fs::metadata(start) {
         Ok(meta) => plan.dev = meta.dev(),
         Err(e) => {
@@ -655,6 +697,14 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime) -> Plan {
     scan_directory(start, cutoff, &mut plan);
     settle_shared(&mut plan);
     plan
+}
+
+// Whether dir is a node_modules or inside one, by its exact name as the walk compares it. The start
+// is current_dir(), a real path, so a workspace package reached through a link in node_modules is
+// not inside one.
+fn in_node_modules(dir: &Path) -> bool {
+    dir.components()
+        .any(|part| part.as_os_str() == "node_modules")
 }
 
 // Read-only: the current docker context, if its socket is this machine's and its daemon answers,
@@ -723,6 +773,21 @@ fn print_file_plan(plan: &Plan) {
             format_size(folder.size()),
             folder.path.display()
         );
+    }
+    // Counted, never listed or sized: a list would push the Remove lines off screen, and a size
+    // needs the walk --fast skips
+    if plan.modules == Modules::Keep {
+        if in_node_modules(&plan.start) {
+            out!(
+                "Keep {}: it is part of a node_modules (--fast: not scanned)",
+                plan.start.display()
+            );
+        } else {
+            out!(
+                "Keep {} node_modules (--fast: not scanned)",
+                plan.kept_modules
+            );
+        }
     }
     let (dir_bytes, log_bytes) = (plan.dir_bytes(), plan.log_bytes());
     let log_files: usize = plan.logs.iter().map(|folder| folder.files.len()).sum();
@@ -1118,10 +1183,14 @@ fn parse_df_available(output: &str) -> Option<u64> {
 }
 
 // What the removals did, printed as soon as they end
-fn print_removals(outcome: &Outcome) {
+fn print_removals(outcome: &Outcome, plan: &Plan) {
     out!("");
     out!("=== Cleanup Statistics ===");
-    out!("Node.js modules removed: {}", outcome.node_modules);
+    // With --fast, "0 (0 B)" would read as none found
+    match plan.modules {
+        Modules::Remove => out!("Node.js modules removed: {}", outcome.node_modules),
+        Modules::Keep => out!("Node.js modules removed: none (--fast keeps them)"),
+    }
     out!("Rust target directories removed: {}", outcome.target_dirs);
     out!("Next.js .next directories removed: {}", outcome.next_dirs);
     out!("Old files in log folders removed: {}", outcome.old_logs);
@@ -1373,7 +1442,12 @@ mod tests {
     }
 
     fn scan(root: &Path) -> Plan {
-        plan_cleanup(root, cutoff())
+        plan_cleanup(root, cutoff(), Modules::Remove)
+    }
+
+    // The scan of a --fast run
+    fn scan_fast(root: &Path) -> Plan {
+        plan_cleanup(root, cutoff(), Modules::Keep)
     }
 
     // Allocated bytes of path and everything below it, counted the way du does (these trees have
@@ -1407,18 +1481,39 @@ mod tests {
 
     #[test]
     fn flags_parse_and_anything_else_is_refused() {
-        assert_eq!(parse(&[]), Ok(Mode::Clean(Confirm::Ask)));
-        assert_eq!(parse(&["-n"]), Ok(Mode::Clean(Confirm::DryRun)));
-        assert_eq!(parse(&["--dry-run"]), Ok(Mode::Clean(Confirm::DryRun)));
-        assert_eq!(parse(&["-y"]), Ok(Mode::Clean(Confirm::Yes)));
-        assert_eq!(parse(&["--yes"]), Ok(Mode::Clean(Confirm::Yes)));
+        let (all, fast) = (Modules::Remove, Modules::Keep);
+        assert_eq!(parse(&[]), Ok(Mode::Clean(Confirm::Ask, all)));
+        assert_eq!(parse(&["-n"]), Ok(Mode::Clean(Confirm::DryRun, all)));
+        assert_eq!(parse(&["--dry-run"]), Ok(Mode::Clean(Confirm::DryRun, all)));
+        assert_eq!(parse(&["-y"]), Ok(Mode::Clean(Confirm::Yes, all)));
+        assert_eq!(parse(&["--yes"]), Ok(Mode::Clean(Confirm::Yes, all)));
         // --dry-run wins over --yes; --help and --version win over both
-        assert_eq!(parse(&["--yes", "-n"]), Ok(Mode::Clean(Confirm::DryRun)));
-        assert_eq!(parse(&["-y", "-n", "-y"]), Ok(Mode::Clean(Confirm::DryRun)));
+        assert_eq!(
+            parse(&["--yes", "-n"]),
+            Ok(Mode::Clean(Confirm::DryRun, all))
+        );
+        assert_eq!(
+            parse(&["-y", "-n", "-y"]),
+            Ok(Mode::Clean(Confirm::DryRun, all))
+        );
         assert_eq!(parse(&["-h"]), Ok(Mode::Help));
         assert_eq!(parse(&["--yes", "--help"]), Ok(Mode::Help));
         assert_eq!(parse(&["-V"]), Ok(Mode::Version));
         assert_eq!(parse(&["--version", "-n"]), Ok(Mode::Version));
+        // --fast goes with each of them, in any order, as often as given
+        assert_eq!(parse(&["--fast"]), Ok(Mode::Clean(Confirm::Ask, fast)));
+        assert_eq!(
+            parse(&["--fast", "-n"]),
+            Ok(Mode::Clean(Confirm::DryRun, fast))
+        );
+        assert_eq!(
+            parse(&["-y", "--fast"]),
+            Ok(Mode::Clean(Confirm::Yes, fast))
+        );
+        let repeated = ["--fast", "--yes", "--dry-run", "--fast"];
+        assert_eq!(parse(&repeated), Ok(Mode::Clean(Confirm::DryRun, fast)));
+        assert_eq!(parse(&["--fast", "--help"]), Ok(Mode::Help));
+        assert_eq!(parse(&["-V", "--fast"]), Ok(Mode::Version));
         let refused = [
             "--dryrun",
             "--dry-run=1",
@@ -1431,9 +1526,22 @@ mod tests {
             "--",
             "-",
             "",
+            // -f means force in rm and git clean
+            "-f",
+            "-F",
+            "--fast=1",
+            "--Fast",
+            "-fast",
+            "fast",
+            "-nf",
         ];
         for bad in refused {
-            let calls: [&[&str]; 3] = [&[bad], &["--dry-run", bad], &["--help", bad]];
+            let calls: [&[&str]; 4] = [
+                &[bad],
+                &["--dry-run", bad],
+                &["--help", bad],
+                &["--fast", bad],
+            ];
             for args in calls {
                 assert!(parse(args).is_err(), "{args:?} was accepted");
             }
@@ -1442,8 +1550,9 @@ mod tests {
 
     #[test]
     fn a_non_utf8_argument_is_refused() {
-        let arg = OsString::from_vec(b"--dry-run\xff".to_vec());
-        assert!(parse_args([arg]).is_err());
+        for arg in [&b"--dry-run\xff"[..], b"--fast\xff"] {
+            assert!(parse_args([OsString::from_vec(arg.to_vec())]).is_err());
+        }
     }
 
     #[test]
@@ -1545,6 +1654,187 @@ mod tests {
         assert_eq!(plan.warnings, 0);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_fast_scan_keeps_every_node_modules_the_walk_meets() {
+        let root = scratch("fast");
+        let outside = scratch("fast-outside");
+        let (old, now) = (cutoff() - DAY, SystemTime::now());
+        let files = [
+            ("web/package.json", 2, now),
+            ("web/node_modules/a/index.js", 100, now),
+            ("web/.next/cache/page", 10, now),
+            // Next.js standalone output: build output, which goes with its .next
+            ("web/.next/standalone/node_modules/dep/index.js", 10, now),
+            ("app/Cargo.toml", 2, now),
+            ("app/target/debug/app", 1000, now),
+            // Below a node_modules with no package.json beside it: a full scan walks in and finds
+            // these, a fast one never sees them
+            ("lone/node_modules/native/Cargo.toml", 2, now),
+            ("lone/node_modules/native/target/x.o", 10, now),
+            ("lone/node_modules/pkg/logs/devnet/old.2023-01-01", 10, old),
+            // The log rule goes by age alone, whatever its folders are called
+            ("svc/logs/devnet/node_modules/old.2023-01-01", 10, old),
+            // Only the exact name is kept, as everywhere else in the walk
+            ("case/Node_Modules/crate/Cargo.toml", 2, now),
+            ("case/Node_Modules/crate/target/x", 1, now),
+            ("near/node_modules.bak/crate/Cargo.toml", 2, now),
+            ("near/node_modules.bak/crate/target/x", 1, now),
+            ("near/old_node_modules/crate/Cargo.toml", 2, now),
+            ("near/old_node_modules/crate/target/x", 1, now),
+            // Not directories: a file named node_modules, and below, a link to one
+            ("file/package.json", 1, now),
+            ("file/node_modules", 1, now),
+            ("linked/package.json", 1, now),
+        ];
+        for (path, len, mtime) in files {
+            put(&root.join(path), len, mtime);
+        }
+        put(&outside.join("node_modules/x.js"), 1, now);
+        link(
+            &outside.join("node_modules"),
+            &root.join("linked/node_modules"),
+        );
+        // A full scan cannot size this and warns; a fast one never opens it
+        let locked = root.join("web/node_modules/locked");
+        fs::create_dir(&locked).unwrap();
+        chmod(&locked, 0o000);
+
+        let (full, fast) = (scan(&root), scan_fast(&root));
+        let readable = fs::read_dir(&locked).is_ok(); // true when the tests run as root
+
+        chmod(&locked, 0o755);
+        let under =
+            |paths: &[&str]| -> Vec<PathBuf> { paths.iter().map(|p| root.join(p)).collect() };
+        let dirs =
+            |plan: &Plan| -> Vec<PathBuf> { plan.dirs.iter().map(|d| d.path.clone()).collect() };
+        let folders =
+            |plan: &Plan| -> Vec<PathBuf> { plan.logs.iter().map(|l| l.path.clone()).collect() };
+        let everything = [
+            "app/target",
+            "case/Node_Modules/crate/target",
+            "lone/node_modules/native/target",
+            "near/node_modules.bak/crate/target",
+            "near/old_node_modules/crate/target",
+            "web/.next",
+            "web/node_modules",
+        ];
+        assert_eq!(dirs(&full), under(&everything));
+        let kept = [
+            "app/target",
+            "case/Node_Modules/crate/target",
+            "near/node_modules.bak/crate/target",
+            "near/old_node_modules/crate/target",
+            "web/.next",
+        ];
+        assert_eq!(dirs(&fast), under(&kept));
+        // Sized whole, its standalone node_modules included
+        let next = root.join("web/.next");
+        let planned = fast.dirs.iter().find(|dir| dir.path == next).unwrap();
+        assert_eq!(planned.size, du(&next));
+        let networks = ["lone/node_modules/pkg/logs/devnet", "svc/logs/devnet"];
+        assert_eq!(folders(&full), under(&networks));
+        assert_eq!(folders(&fast), under(&["svc/logs/devnet"]));
+        assert_eq!(fast.logs[0].files.len(), 1);
+        // web's and lone's: the file and the link are not directories
+        assert_eq!((full.kept_modules, fast.kept_modules), (0, 2));
+        assert_eq!(full.warnings, u32::from(!readable));
+        assert_eq!(fast.warnings, 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_fast_walk_keeps_a_node_modules_it_cannot_stat() {
+        let root = scratch("fast-unsearchable");
+        let now = SystemTime::now();
+        let web = root.join("web");
+        put(&web.join("package.json"), 1, now);
+        put(&web.join("node_modules/x.js"), 1, now);
+        let mut fast = Plan {
+            start: root.clone(),
+            dev: fs::metadata(&root).unwrap().dev(),
+            modules: Modules::Keep,
+            ..Plan::default()
+        };
+        // Listable, not searchable: the listing names node_modules and a stat of it fails, as for
+        // one removed since the listing (not for root, whose stat works: then this proves less)
+        chmod(&web, 0o444);
+        // A listing without file types (no d_type, unlike APFS) needs that stat to see a directory
+        let typed = fs::read_dir(&web)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name() == "node_modules" && entry.file_type().is_ok());
+
+        scan_directory(&web, cutoff(), &mut fast);
+
+        chmod(&web, 0o755);
+        assert_eq!((fast.kept_modules, fast.warnings), (u32::from(typed), 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_fast_a_file_linked_into_a_kept_node_modules_frees_nothing() {
+        let root = scratch("fast-linked");
+        let now = SystemTime::now();
+        put(&root.join("app/Cargo.toml"), 1, now);
+        // The package.json makes a full scan size web/node_modules, and so meet the second link
+        put(&root.join("web/package.json"), 1, now);
+        // A file of its own, so what the target frees under --fast is not 0 either way
+        put(&root.join("app/target/release/app"), 20_000, now);
+        let addon = root.join("app/target/release/addon.node");
+        put(&addon, 50_000, now);
+        let copy = root.join("web/node_modules/addon/addon.node");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::hard_link(&addon, &copy).unwrap();
+        let target = root.join("app/target");
+        let (target_bytes, file_bytes) = (du(&target), du(&addon));
+        assert!(target_bytes > file_bytes);
+
+        let (full, fast) = (scan(&root), scan_fast(&root));
+
+        // Every link planned: the target, met first, frees the file
+        assert_eq!(full.dirs[0].path, target);
+        assert_eq!(full.dirs[0].size, target_bytes);
+        // The kept link holds its blocks: removing the target frees nothing of it
+        assert_eq!(fast.dirs.len(), 1);
+        assert_eq!(fast.dirs[0].size, target_bytes - file_bytes);
+
+        let outcome = execute(&fast);
+
+        assert!(!target.exists());
+        assert_eq!(fs::metadata(&copy).unwrap().nlink(), 1);
+        let freed = target_bytes - file_bytes;
+        assert_eq!(counts(&outcome.target_dirs), (1, freed));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_fast_scan_from_inside_a_node_modules_plans_nothing() {
+        let root = scratch("fast-inside");
+        let (old, now) = (cutoff() - DAY, SystemTime::now());
+        put(&root.join("web/package.json"), 1, now);
+        let modules = root.join("web/node_modules");
+        put(&modules.join("pkg/package.json"), 1, now);
+        put(&modules.join("pkg/.next/x"), 1, now);
+        put(&modules.join("pkg/node_modules/dep.js"), 1, now);
+        put(&modules.join("pkg/logs/devnet/old.2023-01-01"), 1, old);
+
+        // A full run started there cleans inside the node_modules, as it always has
+        let full = scan(&modules);
+        assert_eq!((full.dirs.len(), full.logs.len()), (2, 1));
+        for start in [modules.clone(), modules.join("pkg")] {
+            let fast = scan_fast(&start);
+            let planned = fast.dirs.len() + fast.logs.len();
+            assert_eq!(planned, 0, "{} planned", start.display());
+            assert_eq!((fast.kept_modules, fast.warnings), (0, 0));
+        }
+        assert!(in_node_modules(Path::new("/a/node_modules")));
+        assert!(in_node_modules(Path::new("/a/node_modules/b")));
+        assert!(!in_node_modules(Path::new("/a/node_modules_x")));
+        assert!(!in_node_modules(Path::new("/a/Node_Modules")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1732,6 +2022,8 @@ mod tests {
         put(&root.join("flat/Cargo.toml"), 1, now);
         put(&root.join("flat/target/x"), 1, now);
         put(&root.join("svc/logs/testnet/old.2023-01-01"), 1, old);
+        put(&root.join("web/package.json"), 1, now);
+        put(&root.join("web/node_modules/x.js"), 1, now);
         let dev = fs::metadata(&root).unwrap().dev();
         let (mut shared, mut warnings) = (SharedInodes::new(), 0);
         let owner = Owner::Dir(0);
@@ -1750,6 +2042,16 @@ mod tests {
         scan_directory(&root, cutoff(), &mut plan);
         assert!(plan.dirs.is_empty() && plan.logs.is_empty());
         assert!(plan.warnings > 0);
+        // The fast walk never opens a node_modules it meets: one on another device is kept too
+        let mut fast = Plan {
+            start: root.clone(),
+            dev: dev + 1,
+            modules: Modules::Keep,
+            ..Plan::default()
+        };
+        scan_directory(&root.join("web"), cutoff(), &mut fast);
+        assert!(fast.dirs.is_empty());
+        assert_eq!((fast.kept_modules, fast.warnings), (1, 0));
         // A subdirectory of a log folder on another device
         let (mut files, mut plan) = (
             Vec::new(),
@@ -2305,5 +2607,17 @@ com.apple.TimeMachine.2026-10-31-150200.local
     fn the_help_states_the_log_age() {
         let age = format!("older than {LOG_MAX_AGE_DAYS} days");
         assert!(USAGE.contains(&age));
+    }
+
+    #[test]
+    fn the_help_says_what_fast_keeps() {
+        assert!(USAGE.starts_with("Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]\n"));
+        assert!(USAGE.contains("node_modules (not with --fast)"));
+        let option = concat!(
+            "\n      --fast     Keep node_modules unscanned, ",
+            "except in a .next, target or log folder it cleans\n"
+        );
+        assert!(USAGE.contains(option));
+        assert!(USAGE.contains("with any .git or node_modules inside it"));
     }
 }
