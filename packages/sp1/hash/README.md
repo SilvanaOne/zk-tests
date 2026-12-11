@@ -16,7 +16,7 @@ This compares performance only. It says nothing about the security of each hash 
 - Rust stable (selected by `rust-toolchain.toml`)
 - Docker, running: guests build inside `ghcr.io/succinctlabs/sp1:v6.10.0`, so no local SP1 toolchain is needed and ELFs and verifying keys are reproducible
 - `protoc`
-- RAM: proving used about 11 GiB of resident memory at 1,000 hashes and 17 to 18 GiB from 20,000 hashes up. On a 32 GiB machine shared with other work, swap use grew from about 130 to 500 million trace cells upward, and by 7 to 21 GiB for the largest proofs
+- RAM: proving used about 11 GiB of resident memory at 1,000 hashes and 17 to 18 GiB from 20,000 hashes up. On a 32 GiB machine shared with other work, swap use grew from about 130 to 500 million trace cells upward, and by 7 to 21 GiB for the largest proofs. There, with SP1's default worker counts, macOS killed a `sha3_512_node` proof of 10,000 hashes, about 2 billion trace cells, when swap ran low
 
 The first build compiles about 500 crates and pulls the image (about 1.5 GB), so it takes a while with no output from the guest step. The image is public and is pulled without credentials, so you need no login, and a stored `ghcr.io` login cannot block it. If the image is removed later, for example by `docker system prune -a`, the next guest build pulls it again.
 

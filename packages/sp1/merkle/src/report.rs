@@ -308,8 +308,11 @@ fn print_net(runs: &[Run]) -> Result<()> {
         };
         let k = point.k.max(1) as f64;
         let calls = hash_calls(run).saturating_sub(hash_calls(base)) as f64;
+        // A point that stops before hashing makes a call or two in all, too few to tell a call's
+        // cost from everything else that differs from the baseline. So per-call figures need at
+        // least one call per record.
         let per_call = |delta: f64| {
-            if calls > 0.0 {
+            if calls >= k {
                 format!("{:.0}", delta / calls)
             } else {
                 "-".to_string()
@@ -354,7 +357,8 @@ fn print_net(runs: &[Run]) -> Result<()> {
         println!("{table}");
         println!(
             "calls: the arm's own hash calls (SHA-256 compressions, Poseidon2 or Keccak-f \
-             permutations, BLAKE3 compressions). A baseline proves nothing: it measures what a \
+             permutations, BLAKE3 compressions). Per-call columns need at least one call per \
+             record. A baseline proves nothing: it measures what a \
              batch costs besides hashing, plus its own mix of a few instructions per lane for each \
              tree operation. So these figures are each hash less that mix. The mix is the same for \
              every hash of one width and small next to a SHA-256, Keccak-f or BLAKE3 call, but not \
