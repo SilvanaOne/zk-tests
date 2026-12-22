@@ -1,6 +1,8 @@
 // End-to-end runs of the mclean binary in scratch trees. PATH names only a directory of fake docker,
-// tmutil and df, so the real ones cannot run. Fixtures are built at run time: a real mclean run from
-// above this repo must find nothing here to plan.
+// tmutil, df and ps, and uv where a test adds it, so the real ones cannot run; HOME is unset unless a
+// test gives a scratch home.
+// Fixtures are built at run time: a real mclean run from above this repo must find nothing here to
+// plan.
 #![cfg(target_os = "macos")]
 
 use std::fs::{self, File};
@@ -9,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const INSPECT: &str = "docker context inspect --format {{.Name}} {{.Endpoints.docker.Host}}";
 const SYSTEM_DF: &str = "docker --context desktop-linux system df";
@@ -19,10 +21,13 @@ const BUILDER_PRUNE: &str =
 const LIST: &str = "tmutil listlocalsnapshots /";
 const THIN: &str = "tmutil thinlocalsnapshots / 99999999999 4";
 const DF: &str = "df -kP .";
+const PS: &str = "ps -axww -o pid=,ppid=,args=";
 const PROMPT: &[u8] = b"Proceed? [y/N] ";
 
 // Each fake logs its arguments first; these bodies use shell builtins only, because PATH holds
-// nothing else. FAKE_* variables choose how they fail.
+// nothing else. FAKE_* variables choose how they fail, and $scratch is the scratch root.
+// The system prune reclaims FAKE_RECLAIMED (120MB) and, unless that is 0B, leaves the mark the fake
+// df returns Docker's space on.
 const FAKE_DOCKER: &str = r#"
 case "$*" in
   "context inspect --format {{.Name}} {{.Endpoints.docker.Host}}")
@@ -32,32 +37,69 @@ case "$*" in
     printf 'TYPE SIZE\nImages 1.2GB\n' ;;
   "--context desktop-linux system prune -a -f")
     [ -n "$FAKE_PRUNE_FAILS" ] && { echo "prune failed" >&2; exit 1; }
-    printf 'Deleted Images:\nuntagged: x\n\nTotal reclaimed space: 1.2GB\n' ;;
+    reclaimed="${FAKE_RECLAIMED:-120MB}"
+    [ "$reclaimed" = 0B ] || : > "$scratch/pruned"
+    printf 'Deleted Images:\nuntagged: x\n\nTotal reclaimed space: %s\n' "$reclaimed" ;;
   "--context desktop-linux builder prune -a -f --builder desktop-linux")
     printf 'ID\tRECLAIMABLE\tSIZE\nTotal:\t0B\n' ;;
   *) echo "unexpected docker arguments: $*" >&2; exit 9 ;;
 esac
 "#;
+// One snapshot, holding files unless FAKE_DATALESS is set; thinning leaves a mark for the fake df,
+// or fails with FAKE_THIN_FAILS
 const FAKE_TMUTIL: &str = r#"
 case "$*" in
   "listlocalsnapshots /")
     [ -n "$FAKE_TMUTIL_FAILS" ] && { echo "tmutil failed" >&2; exit 1; }
-    printf 'Snapshots for disk /:\ncom.apple.TimeMachine.2026-10-31-150000.local\n' ;;
+    printf 'Snapshots for disk /:\ncom.apple.TimeMachine.2026-10-31-150000.local%s\n' "${FAKE_DATALESS:+ (dataless)}" ;;
   "thinlocalsnapshots / 99999999999 4")
+    [ -n "$FAKE_THIN_FAILS" ] && { echo "thin failed" >&2; exit 1; }
+    : > "$scratch/thinned"
     printf 'Thinned local snapshots:\n2026-10-31-150000\n' ;;
   *) echo "unexpected tmutil arguments: $*" >&2; exit 9 ;;
 esac
 "#;
-// 1 MiB free while FAKE_DF_MARK exists, 2 MiB once it is gone
+// launchd and the FAKE_PS lines; from call FAKE_PS_FAILS_FROM on, a failure
+const FAKE_PS: &str = r#"
+calls=0
+[ -e "$scratch/ps-calls" ] && read -r calls < "$scratch/ps-calls"
+calls=$((calls + 1))
+echo "$calls" > "$scratch/ps-calls"
+if [ -n "$FAKE_PS_FAILS_FROM" ] && [ "$calls" -ge "$FAKE_PS_FAILS_FROM" ]; then
+  echo "ps failed" >&2; exit 1
+fi
+printf '%s\n' "    1     0 /sbin/launchd" "$FAKE_PS"
+"#;
+// uv's prune of the cache in the home folder, run there
+const FAKE_UV: &str = r#"
+case "$*" in
+  "cache prune --cache-dir $HOME/.cache/uv")
+    [ "$PWD" = "$HOME" ] || { echo "uv ran in $PWD" >&2; exit 8; }
+    echo "Removed 2 files (1.0KiB)" ;;
+  *) echo "unexpected uv arguments: $*" >&2; exit 9 ;;
+esac
+"#;
+// 1 MiB free while FAKE_DF_MARK exists, 2 MiB once it is gone. Once a prune reclaimed something,
+// FAKE_RETURNED_KIB (120 MB) more, from the first df call after FAKE_RETURN_AFTER (0) of them, as
+// Docker Desktop returns it; 1 GiB more once thinned.
 const FAKE_DF: &str = r#"
 [ -n "$FAKE_DF_FAILS" ] && { echo "df failed" >&2; exit 1; }
 available=1024
 [ -n "$FAKE_DF_MARK" ] && [ ! -e "$FAKE_DF_MARK" ] && available=2048
+if [ -e "$scratch/pruned" ]; then
+  calls=0
+  [ -e "$scratch/df-calls" ] && read -r calls < "$scratch/df-calls"
+  calls=$((calls + 1))
+  echo "$calls" > "$scratch/df-calls"
+  [ "$calls" -gt "${FAKE_RETURN_AFTER:-0}" ] && available=$((available + ${FAKE_RETURNED_KIB:-117188}))
+fi
+[ -e "$scratch/thinned" ] && available=$((available + 1048576))
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 4096 1024 %s 50%% /\n' "$available"
 "#;
 
-// A scratch directory: bin/ with the fakes, tree/ to run in, outside/ for what must survive, and
-// the fakes' log. All of it goes when the test ends, also when it fails.
+// A scratch directory: bin/ with the fakes, tree/ to run in, outside/ for what must survive, home/
+// for a test that gives mclean a home folder, and the fakes' log. All of it goes when the test ends,
+// also when it fails.
 struct Scratch {
     root: PathBuf,
 }
@@ -69,21 +111,22 @@ impl Scratch {
         let root = temp.join(format!("mclean-cli-{}-{test}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let scratch = Scratch { root };
-        for dir in ["bin", "tree", "outside"] {
+        for dir in ["bin", "tree", "outside", "home"] {
             fs::create_dir(scratch.root.join(dir)).unwrap();
         }
         scratch.fake("docker", FAKE_DOCKER);
         scratch.fake("tmutil", FAKE_TMUTIL);
         scratch.fake("df", FAKE_DF);
+        scratch.fake("ps", FAKE_PS);
         scratch
     }
 
     fn fake(&self, name: &str, body: &str) {
         let path = self.root.join("bin").join(name);
-        let log = self.log();
         let script = format!(
-            "#!/bin/bash\necho \"{name} $*\" >> '{}'\n{body}",
-            log.display()
+            "#!/bin/bash\nscratch='{}'\necho \"{name} $*\" >> '{}'\n{body}",
+            self.root.display(),
+            self.log().display()
         );
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -99,6 +142,10 @@ impl Scratch {
 
     fn outside(&self, path: &str) -> PathBuf {
         self.root.join("outside").join(path)
+    }
+
+    fn home(&self, path: &str) -> PathBuf {
+        self.root.join("home").join(path)
     }
 
     // mclean in tree/, with stdin closed and PATH always set: libc falls back to /usr/bin:/bin
@@ -119,6 +166,13 @@ impl Scratch {
         self.command()
     }
 
+    // The same with home/ as the home folder
+    fn mclean_at_home(&self) -> Command {
+        let mut command = self.mclean();
+        command.env("HOME", self.root.join("home"));
+        command
+    }
+
     fn calls(&self) -> Vec<String> {
         match fs::read_to_string(self.log()) {
             Ok(calls) => calls.lines().map(String::from).collect(),
@@ -126,10 +180,14 @@ impl Scratch {
         }
     }
 
-    // Every path in tree/ and outside/, links not followed
+    // Every path in tree/, outside/ and home/, links not followed
     fn listing(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        let mut dirs = vec![self.root.join("tree"), self.root.join("outside")];
+        let mut dirs = vec![
+            self.root.join("tree"),
+            self.root.join("outside"),
+            self.root.join("home"),
+        ];
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
@@ -181,6 +239,48 @@ impl Scratch {
         put_old(&self.tree("lone/node_modules/pkg/logs/devnet/old.2026-01-01"));
     }
 
+    // A home folder with a small cache of each kind, and the processes FAKE_PS shows using some:
+    // rustc (Cargo's sources) and a server npx fetched (its folder). Gradle's caches are a link out.
+    fn home_caches(&self) -> String {
+        for path in HOME_GONE.iter().chain(HOME_KEPT) {
+            put(&self.home(path));
+        }
+        put_old(&self.home(HOME_OLD_LOG));
+        fs::write(
+            self.home(".cursor/extensions/.obsolete"),
+            r#"{"pub.ext-1.0.0":true}"#,
+        )
+        .unwrap();
+        put(&self.outside("gradle/caches/kept"));
+        fs::create_dir(self.home(".gradle")).unwrap();
+        symlink(self.outside("gradle/caches"), self.home(".gradle/caches")).unwrap();
+        self.fake("uv", FAKE_UV);
+        let server = self.home(".npm/_npx/1a2b/node_modules/.bin/server");
+        format!(
+            "   40     1 /opt/rust/bin/rustc --crate-name serde\n   50     1 node {}",
+            server.display()
+        )
+    }
+
+    fn assert_home_caches_cleaned(&self) {
+        for gone in HOME_GONE_ROOTS {
+            assert!(!self.home(gone).exists(), "{gone} is still there");
+        }
+        for kept in HOME_KEPT {
+            assert!(self.home(kept).exists(), "{kept} was removed");
+        }
+        assert!(self.home("Library/Logs/DiagnosticReports").is_dir());
+        assert!(self.home(".cursor/extensions/.obsolete").is_file());
+        assert!(self.home(".gradle/caches").is_symlink());
+        assert!(self.outside("gradle/caches/kept").exists());
+        // Nothing is left renamed aside
+        let aside = self
+            .listing()
+            .into_iter()
+            .find(|path| path.to_string_lossy().contains(".mclean-removing-"));
+        assert_eq!(aside, None);
+    }
+
     fn assert_planned_items_gone(&self) {
         for path in BUILD_DIRS.iter().chain(OLD_LOGS) {
             assert!(!self.tree(path).exists(), "{path} is still there");
@@ -211,6 +311,44 @@ impl Scratch {
 }
 
 const BUILD_DIRS: &[&str] = &["js/node_modules", "js/.next", "rs/target"];
+// In home/: the files of the caches a confirmed run removes, and what goes of them
+const HOME_GONE: &[&str] = &[
+    ".npm/_cacache/index-v5/aa/bb",
+    ".npm/_npx/3c4d/node_modules/tool/index.js",
+    "Library/Caches/Homebrew/downloads/abc--jq-1.7.tar.gz",
+    ".pulumi/plugins/resource-aws-v7.9.0/pulumi-resource-aws",
+    ".pulumi/plugins/resource-aws-v7.9.0.lock",
+    "Library/pnpm/store/v3/files/00/a",
+    "Library/pnpm/store/v10/files/00/a",
+    ".cursor/extensions/pub.ext-1.0.0/package.json",
+];
+const HOME_GONE_ROOTS: &[&str] = &[
+    ".npm/_cacache",
+    ".npm/_npx/3c4d",
+    "Library/Caches/Homebrew/downloads",
+    ".pulumi/plugins/resource-aws-v7.9.0",
+    ".pulumi/plugins/resource-aws-v7.9.0.lock",
+    "Library/pnpm/store/v3",
+    "Library/pnpm/store/v10",
+    "Library/Logs/DiagnosticReports/old.ips",
+    ".cursor/extensions/pub.ext-1.0.0",
+];
+const HOME_OLD_LOG: &str = "Library/Logs/DiagnosticReports/old.ips";
+// What stays: in use, the newest, what a cache keeps, and caches mclean does not remove
+const HOME_KEPT: &[&str] = &[
+    ".npm/_npx/1a2b/node_modules/server/index.js",
+    ".cargo/registry/src/index.crates.io-1/serde-1.0.0/lib.rs",
+    ".cargo/registry/cache/index.crates.io-1/serde-1.0.0.crate",
+    "Library/Caches/Homebrew/api/formula.jws.json",
+    "Library/Caches/Homebrew/.cleaned",
+    ".pulumi/plugins/resource-aws-v7.10.0/pulumi-resource-aws",
+    ".pulumi/plugins/resource-aws-v7.10.0.lock",
+    "Library/pnpm/store/v11/files/00/a",
+    ".cursor/extensions/pub.ext-1.1.0/package.json",
+    ".cache/uv/CACHEDIR.TAG",
+    "Library/Logs/new.log",
+    ".yarn/berry/cache/a.zip",
+];
 const OLD_LOGS: &[&str] = &[
     "svc/logs/devnet/agent/agent.2026-01-01",
     "svc/logs/mainnet/sub/deep/node.2026-01-01",
@@ -298,6 +436,22 @@ fn answering(command: &mut Command, answer: &str) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+// The calls of a confirmed run with Docker up to the prunes: the probes, free space before the
+// removals and right before the prunes, both prunes; then tail
+fn pruned_then(tail: &[&'static str]) -> Vec<&'static str> {
+    let mut calls = vec![
+        INSPECT,
+        SYSTEM_DF,
+        LIST,
+        DF,
+        DF,
+        SYSTEM_PRUNE,
+        BUILDER_PRUNE,
+    ];
+    calls.extend_from_slice(tail);
+    calls
 }
 
 fn assert_has(output: &str, wanted: &str) {
@@ -421,11 +575,15 @@ fn a_dry_run_wins_over_yes_and_only_reads() {
         "context desktop-linux at unix:///var/run/docker.sock".to_string(),
         "and 5 files in log folders (20.00 KiB), ".to_string(),
         "Time Machine: 1 local snapshot(s) of /".to_string(),
-        "No thinning: this plan removes less than 1.00 GiB".to_string(),
+        "Then, if the removals and Docker's prunes free 1.00 GiB or more, run: tmutil thinlocalsnapshots / 99999999999 4 (may delete every local snapshot of /".to_string(),
+        "Then wait up to 60 s for Docker to return the pruned space to macOS".to_string(),
         "Dry run: nothing was removed.".to_string(),
     ] {
         assert_has(&stdout, &line);
     }
+    // In the order they would run
+    let prunes = stdout.find("Run: docker").unwrap();
+    assert!(prunes < stdout.find("Time Machine: ").unwrap());
     assert_lacks(&stdout, "Proceed?");
     assert_lacks(&stdout, "--fast");
 }
@@ -455,23 +613,14 @@ fn declining_removes_nothing() {
     assert!(probes_only, "{:?}", scratch.calls());
 }
 
-// Removals, then the prunes, each once and in order, and the free space measured around them
+// Removals, then the prunes, each once and in order, and the free space measured around them. The
+// snapshot holds files and the run frees less than 1 GiB: nothing is thinned, so the run does not
+// wait for Docker's space.
 fn assert_a_confirmed_run(scratch: &Scratch, output: &Output) {
     assert_eq!(output.status.code(), Some(0));
     scratch.assert_planned_items_gone();
     scratch.assert_the_rest_stays();
-    assert_eq!(
-        scratch.calls(),
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
     let stdout = text(&output.stdout);
     for line in [
         "Node.js modules removed: 1 (",
@@ -479,15 +628,16 @@ fn assert_a_confirmed_run(scratch: &Scratch, output: &Output) {
         "Next.js .next directories removed: 1 (",
         "Old files in log folders removed: 5 (",
         "Total removed (files): ",
-        "Docker reclaimed: 1.2GB",
+        "Docker reclaimed: 120MB",
         "Docker reclaimed: 0B",
+        "Docker's prunes reclaimed 114.44 MiB by Docker's count; not waited for: local snapshots of / hold Docker's older data until they are thinned\n",
         "Cleanup completed successfully!",
-        "Free space: 1.00 MiB before, 2.00 MiB after (gained 1.00 MiB)",
-        "Docker's share is not in that figure yet",
+        "Free space: 1.00 MiB before, 116.44 MiB after (gained 115.44 MiB)",
         "1 local snapshot(s) of / may still hold deleted files. To free that space run: tmutil thinlocalsnapshots / 99999999999 4",
     ] {
         assert_has(&stdout, line);
     }
+    assert_lacks(&stdout, "Waiting up to");
     assert_lacks(&stdout, "--fast");
 }
 
@@ -595,18 +745,7 @@ fn fast_removes_all_but_node_modules_and_prunes_in_order() {
         assert!(scratch.tree(path).exists(), "{path} was removed");
     }
     assert!(scratch.tree("js/node_modules/out.js").is_symlink());
-    assert_eq!(
-        scratch.calls(),
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
     let stdout = text(&output.stdout);
     for line in [
         "(--yes, removes without asking; --fast, keeps node_modules): scanning ",
@@ -615,9 +754,9 @@ fn fast_removes_all_but_node_modules_and_prunes_in_order() {
         "Rust target directories removed: 1 (",
         "Next.js .next directories removed: 1 (",
         "Old files in log folders removed: 5 (",
-        "Docker reclaimed: 1.2GB",
+        "Docker reclaimed: 120MB",
         "Cleanup completed successfully!",
-        "Free space: 1.00 MiB before, 2.00 MiB after (gained 1.00 MiB)",
+        "Free space: 1.00 MiB before, 116.44 MiB after (gained 115.44 MiB)",
     ] {
         assert_has(&stdout, line);
     }
@@ -705,67 +844,80 @@ fn fast_from_inside_a_node_modules_scans_nothing() {
     assert_eq!(scratch.calls(), [LIST, LIST, LIST]);
 }
 
-// A run with clones of one seed in a target, each counting in full. They cost almost no disk, so a
-// real 1 GiB is not needed. count gets the size of a clone. Returns the calls and the output.
-fn run_with_clones(test: &str, count: impl Fn(u64) -> u64) -> (Vec<String>, String) {
-    let scratch = Scratch::new(test);
-    put(&scratch.tree("rs/Cargo.toml"));
+// Clones of a 4 MiB seed in dir, which must not exist yet; count gets the size of a clone
+fn put_clones(scratch: &Scratch, dir: &Path, count: impl Fn(u64) -> u64) {
     let seed = scratch.root.join("seed");
     let mut file = File::create(&seed).unwrap();
     file.write_all(&vec![7; 4 << 20]).unwrap();
     file.sync_all().unwrap();
-    let target = scratch.tree("rs/target");
-    fs::create_dir(&target).unwrap();
-    fs::copy(&seed, target.join("c0")).unwrap();
-    let each = fs::metadata(target.join("c0")).unwrap().blocks() * 512;
+    fs::create_dir_all(dir).unwrap();
+    fs::copy(&seed, dir.join("c0")).unwrap();
+    let each = fs::metadata(dir.join("c0")).unwrap().blocks() * 512;
     for clone in 1..count(each) {
-        fs::copy(&seed, target.join(format!("c{clone}"))).unwrap();
+        fs::copy(&seed, dir.join(format!("c{clone}"))).unwrap();
     }
-    let output = scratch.mclean().arg("-y").output().unwrap();
+}
+
+// A run with clones of one seed in a target, each counting in full. They cost almost no disk, so a
+// real 1 GiB is not needed. count gets the size of a clone; env goes to mclean. Returns the calls
+// and the output.
+fn run_with_clones(
+    test: &str,
+    count: impl Fn(u64) -> u64,
+    env: &[(&str, &str)],
+) -> (Vec<String>, String) {
+    let scratch = Scratch::new(test);
+    put(&scratch.tree("rs/Cargo.toml"));
+    put_clones(&scratch, &scratch.tree("rs/target"), count);
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
     assert!(output.status.success());
     (scratch.calls(), text(&output.stdout))
 }
 
 #[test]
-fn thinning_starts_at_one_gib_and_comes_before_the_prunes() {
+fn thinning_starts_at_one_gib_and_comes_after_the_prunes() {
     const GIB: u64 = 1 << 30;
-    let (calls, stdout) = run_with_clones("below-gib", |each| (GIB - 1) / each);
-    assert_eq!(
-        calls,
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
-    assert_has(&stdout, "No thinning: this plan removes less than 1.00 GiB");
-    assert_has(&stdout, "may still hold deleted files");
-
-    let (calls, stdout) = run_with_clones("at-gib", |each| (GIB - 1) / each + 1);
-    assert_eq!(
-        calls,
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            THIN,
-            LIST,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
+    let below = |each| (GIB - 1) / each;
+    // Just under 1 GiB of removals, and Docker frees nothing: no thinning, and no wait
+    let (calls, stdout) = run_with_clones("below-gib", below, &[("FAKE_RECLAIMED", "0B")]);
+    assert_eq!(calls, pruned_then(&[DF]));
     assert_has(
         &stdout,
-        "Then, if 1.00 GiB or more was removed, run: tmutil thinlocalsnapshots / 99999999999 4",
+        "Then, if the removals and Docker's prunes free 1.00 GiB or more, run: tmutil thinlocalsnapshots / 99999999999 4",
     );
+    assert_has(&stdout, "may still hold deleted files");
+    assert_lacks(&stdout, "Waiting up to");
+    assert_lacks(&stdout, "Docker's prunes reclaimed");
+
+    // The same removals and 120 MB from Docker pass 1 GiB: thinning after the prunes, then the wait
+    // (the snapshot is dataless, so the 15 s floor does not apply), then the snapshots left
+    let env = [("FAKE_DATALESS", "1")];
+    let (calls, stdout) = run_with_clones("docker-tips-it", below, &env);
+    assert_eq!(calls, pruned_then(&[THIN, DF, LIST, DF]));
     assert_has(&stdout, "may delete every local snapshot");
+    assert_has(&stdout, "Waiting up to ");
+    assert_has(
+        &stdout,
+        "Docker's prunes reclaimed 114.44 MiB by Docker's count; with thinning, free space rose 1.11 GiB, measured ",
+    );
     assert_has(&stdout, "Local snapshots left: 1");
+    let thin = stdout.find("Running: tmutil").unwrap();
+    assert!(stdout.find("Docker reclaimed: 0B").unwrap() < thin);
+    assert!(thin < stdout.find("Waiting up to").unwrap());
+    assert!(stdout.find("Waiting up to").unwrap() < stdout.find("Local snapshots left").unwrap());
+    assert_lacks(&stdout, "may still hold deleted files");
+
+    // 1 GiB of removals alone: thinning, and with nothing from Docker, no wait
+    let at = |each| (GIB - 1) / each + 1;
+    let (calls, stdout) = run_with_clones("at-gib", at, &[("FAKE_RECLAIMED", "0B")]);
+    assert_eq!(calls, pruned_then(&[THIN, LIST, DF]));
+    assert_has(&stdout, "Local snapshots left: 1");
+    assert_lacks(&stdout, "Waiting up to");
 }
 
 #[test]
@@ -851,7 +1003,11 @@ fn a_daemon_that_is_down_is_a_warning() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     scratch.assert_planned_items_gone();
-    assert_has(&text(&output.stdout), "Warning: skipping Docker");
+    let stdout = text(&output.stdout);
+    assert_has(&stdout, "Warning: skipping Docker");
+    // Without Docker the plan's own size decides, and nothing is waited for
+    assert_has(&stdout, "No thinning: this plan removes less than 1.00 GiB");
+    assert_lacks(&stdout, "Then wait up to");
     assert_eq!(scratch.calls(), [INSPECT, SYSTEM_DF, LIST, DF, DF]);
 }
 
@@ -870,18 +1026,9 @@ fn a_failed_prune_is_a_warning_and_the_next_one_still_runs() {
     assert_has(&stdout, "Cleanup completed with warnings");
     assert_has(&stdout, "Warnings: 1");
     assert_has(&text(&output.stderr), "prune failed");
-    assert_eq!(
-        scratch.calls(),
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
+    // The failed prune counts nothing, the other one 0B: nothing to wait for
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
+    assert_lacks(&stdout, "Docker's prunes reclaimed");
 }
 
 #[test]
@@ -902,7 +1049,8 @@ fn df_and_tmutil_problems_are_warnings() {
     assert_has(&stderr, "Warning: cannot measure free space");
     let stdout = text(&output.stdout);
     assert_has(&stdout, "Cleanup completed with warnings");
-    assert_lacks(&stdout, "Docker's share");
+    // No base to compare with: no wait
+    assert_lacks(&stdout, "Waiting up to");
 }
 
 #[test]
@@ -921,6 +1069,7 @@ fn off_the_startup_volume_nothing_is_thinned() {
         "No thinning: this directory is not on the startup volume",
     );
     assert_lacks(&stdout, "tmutil");
+    assert_lacks(&stdout, "Then wait up to");
     assert_eq!(scratch.calls(), [INSPECT, SYSTEM_DF]);
 }
 
@@ -948,17 +1097,139 @@ fn an_empty_tree_with_docker_still_asks_and_prunes() {
     let output = answering(&mut scratch.mclean(), "y\n");
     assert_eq!(output.status.code(), Some(0));
     assert_has(&text(&output.stdout), "Total removed (files): 0 B");
-    assert_eq!(
-        scratch.calls(),
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
+}
+
+#[test]
+fn without_a_snapshot_holding_files_the_run_waits_for_docker() {
+    let scratch = Scratch::new("wait");
+    scratch.project_tree();
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_DF_MARK", scratch.tree("js/node_modules"))
+        .env("FAKE_DATALESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    // One sample: Docker's 120 MB is there at once
+    assert_eq!(scratch.calls(), pruned_then(&[DF, DF]));
+    let stdout = text(&output.stdout);
+    for line in [
+        "Waiting up to 60 s for Docker to return the space to macOS...\n",
+        "Docker's prunes reclaimed 114.44 MiB by Docker's count; free space rose 114.44 MiB, measured 0 s after the prunes\n",
+        "Cleanup completed successfully!",
+        "Free space: 1.00 MiB before, 116.44 MiB after (gained 115.44 MiB)",
+    ] {
+        assert_has(&stdout, line);
+    }
+    // After the prunes, before the status
+    let wait = stdout.find("Waiting up to").unwrap();
+    assert!(stdout.find("Docker reclaimed: 0B").unwrap() < wait);
+    assert!(wait < stdout.find("Cleanup completed").unwrap());
+    assert_lacks(&stdout, "may still hold deleted files");
+    assert_lacks(&stdout, "Docker may still be returning space");
+}
+
+#[test]
+fn docker_alone_can_make_thinning_due() {
+    let scratch = Scratch::new("docker-thins");
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_RECLAIMED", "1.2GB")
+        .env("FAKE_RETURNED_KIB", "1171875")
+        .env("FAKE_DATALESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(scratch.calls(), pruned_then(&[THIN, DF, LIST, DF]));
+    let stdout = text(&output.stdout);
+    for line in [
+        "Total removed (files): 0 B",
+        "Docker reclaimed: 1.2GB",
+        "Running: tmutil thinlocalsnapshots / 99999999999 4",
+        "Docker's prunes reclaimed 1.12 GiB by Docker's count; with thinning, free space rose 2.12 GiB, measured ",
+    ] {
+        assert_has(&stdout, line);
+    }
+}
+
+#[test]
+fn the_wait_polls_until_the_space_arrives() {
+    let scratch = Scratch::new("wait-polls");
+    let started = Instant::now();
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_DATALESS", "1")
+        .env("FAKE_RETURN_AFTER", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    // Nothing at the first sample, Docker's space at the second, 1 s later
+    assert_eq!(scratch.calls(), pruned_then(&[DF, DF, DF]));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let stdout = text(&output.stdout);
+    assert_has(
+        &stdout,
+        "Docker's prunes reclaimed 114.44 MiB by Docker's count; free space rose 114.44 MiB, measured 1 s after the prunes\n",
+    );
+    assert_lacks(&stdout, "Docker may still be returning space");
+}
+
+#[test]
+fn nothing_reclaimed_means_no_wait() {
+    // Nothing, and less than other programs' noise
+    for reclaimed in ["0B", "2.1kB"] {
+        let scratch = Scratch::new(&format!("no-wait-{reclaimed}"));
+        let output = scratch
+            .mclean()
+            .arg("-y")
+            .env("FAKE_RECLAIMED", reclaimed)
+            .env("FAKE_DATALESS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(scratch.calls(), pruned_then(&[DF]), "{reclaimed}");
+        let stdout = text(&output.stdout);
+        assert_has(&stdout, &format!("Docker reclaimed: {reclaimed}\n"));
+        assert_lacks(&stdout, "Waiting up to");
+        assert_lacks(&stdout, "Docker's prunes reclaimed");
+    }
+}
+
+#[test]
+fn a_failed_thinning_means_no_wait() {
+    const GIB: u64 = 1 << 30;
+    // 1 GiB of removals and Docker's 120 MB make thinning due, but it fails: the snapshot still
+    // holds Docker's older data, so there is nothing to wait for
+    let at = |each| (GIB - 1) / each + 1;
+    let (calls, stdout) = run_with_clones("thin-fails", at, &[("FAKE_THIN_FAILS", "1")]);
+    assert_eq!(calls, pruned_then(&[THIN, LIST, DF]));
+    assert_has(
+        &stdout,
+        "Docker's prunes reclaimed 114.44 MiB by Docker's count; not waited for: local snapshots of / hold Docker's older data until they are thinned\n",
+    );
+    assert_lacks(&stdout, "Waiting up to");
+}
+
+#[test]
+fn a_count_mclean_cannot_read_is_still_reported() {
+    let scratch = Scratch::new("unreadable-count");
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_RECLAIMED", "1.2ZB")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
+    let stdout = text(&output.stdout);
+    assert_has(&stdout, "Docker reclaimed: 1.2ZB\n");
+    assert_has(
+        &stdout,
+        "Docker's prunes reclaimed an amount mclean could not read; not waited for: local snapshots of / hold Docker's older data until they are thinned\n",
     );
 }
 
@@ -993,18 +1264,7 @@ fn a_closed_stdout_and_stderr_do_not_stop_the_run() {
         .unwrap();
     assert_eq!(status.code(), Some(0));
     scratch.assert_planned_items_gone();
-    assert_eq!(
-        scratch.calls(),
-        [
-            INSPECT,
-            SYSTEM_DF,
-            LIST,
-            DF,
-            SYSTEM_PRUNE,
-            BUILDER_PRUNE,
-            DF
-        ]
-    );
+    assert_eq!(scratch.calls(), pruned_then(&[DF]));
 
     // Both, with a warning on the way: no docker
     let scratch = Scratch::new("closed-both");
@@ -1102,4 +1362,409 @@ fn a_swap_at_the_prompt_is_skipped() {
     assert!(moved.join("agent/thesis.2026-01-01").exists());
     assert_has(&rest, "Skipped (changed since the scan): 2\n");
     assert_has(&rest, "Cleanup completed with warnings");
+}
+
+// The info tests stop before HOME is read: a whole run walks the real /Applications and
+// /opt/homebrew, and a parsing mistake must never walk the home folder during make check. The unit
+// tests in src/info.rs run all of it on scratch trees.
+#[test]
+fn info_arguments() {
+    let scratch = Scratch::new("info-arguments");
+    scratch.project_tree();
+    let before = scratch.listing();
+    // A cleanup's flags with info, or --all without it, start nothing
+    let refused: [&[&str]; 8] = [
+        &["--all"],
+        &["--all", "-y"],
+        &["info", "-n"],
+        &["info", "--dry-run"],
+        &["-y", "info"],
+        &["info", "--yes"],
+        &["info", "--fast"],
+        &["info", "--info"],
+    ];
+    for args in refused {
+        let output = scratch.mclean().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_has(&text(&output.stderr), "Usage: mclean");
+    }
+    let output = scratch.mclean().args(["info", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    assert_has(&text(&output.stdout), "\n       mclean info [--all]\n");
+    let output = scratch.mclean().args(["-V", "info"]).output().unwrap();
+    assert!(output.status.success());
+    let version = format!("mclean {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(text(&output.stdout), version);
+    assert_eq!(scratch.listing(), before);
+    assert!(scratch.calls().is_empty());
+}
+
+#[test]
+fn info_needs_home() {
+    let scratch = Scratch::new("info-home");
+    // Scratch::command clears the environment, so the first has no HOME at all
+    let homes = [
+        None,
+        Some(PathBuf::new()),
+        Some(PathBuf::from("relative/home")),
+        Some(scratch.root.join("missing")),
+    ];
+    for home in &homes {
+        let mut command = scratch.mclean();
+        command.arg("info");
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{home:?}");
+        assert!(output.stdout.is_empty(), "{home:?}");
+        assert_has(&text(&output.stderr), "Error: ");
+    }
+    assert!(scratch.calls().is_empty());
+}
+
+#[test]
+fn info_all_needs_a_terminal() {
+    let scratch = Scratch::new("info-all");
+    // stdin is closed: nobody could answer macOS
+    let output = scratch
+        .mclean()
+        .args(["info", "--all"])
+        .env("HOME", scratch.tree(""))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let refusal = "mclean info --all can make macOS ask for access; run it in a terminal";
+    assert_has(&text(&output.stderr), refusal);
+    assert!(scratch.calls().is_empty());
+}
+
+// The calls as strings: some are built at run time
+fn owned(calls: &[&str]) -> Vec<String> {
+    calls.iter().map(|call| call.to_string()).collect()
+}
+
+#[test]
+fn home_caches_go_in_a_confirmed_run_but_what_a_program_uses() {
+    let scratch = Scratch::new("home-caches");
+    let ps = scratch.home_caches();
+    let output = scratch
+        .mclean_at_home()
+        .arg("-y")
+        .env("FAKE_PS", &ps)
+        .output()
+        .unwrap();
+    let stdout = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    scratch.assert_home_caches_cleaned();
+    // ps for the preview and again right before the caches go, which is before the prunes; uv runs
+    // on its cache
+    let uv = format!(
+        "uv cache prune --cache-dir {}",
+        scratch.home(".cache/uv").display()
+    );
+    let mut expected = owned(&[PS, INSPECT, SYSTEM_DF, LIST, DF, PS]);
+    expected.push(uv);
+    expected.extend(owned(&[DF, SYSTEM_PRUNE, BUILDER_PRUNE, DF]));
+    assert_eq!(scratch.calls(), expected);
+    for line in [
+        "Home caches (machine-wide; programs download or rebuild them when needed):\n",
+        "Remove ~/.npm/_cacache (",
+        "): npm's download cache; npm downloads packages again\n",
+        "Remove 1 folder in ~/.npm/_npx (",
+        "Keep ~/.npm/_npx/1a2b: in use by server (pid 50)\n",
+        "Skip ~/.cargo/registry/src: in use by rustc (pid 40)\n",
+        "Remove 1 entry in ~/Library/Caches/Homebrew (",
+        "): Homebrew's downloads; brew downloads a bottle again to install it\n",
+        "Remove 1 older version in ~/.pulumi/plugins (",
+        "), the newest of each plugin kept: Pulumi's plugins; pulumi installs a version a program needs\n",
+        "Remove v3, v10 in ~/Library/pnpm/store (",
+        "), the newest (v11) kept: pnpm's older store generations; an older pnpm that a project pins (packageManager) downloads into its generation again when it installs\n",
+        "Remove 1 file older than 30 days in ~/Library/Logs (",
+        "Run: uv cache prune --cache-dir ~/.cache/uv (uv's cache: it removes only what nothing uses)\n",
+        "Remove 1 older extension version in ~/.cursor/extensions (",
+        "), which the editor marked obsolete: Cursor's extensions\n",
+        "Skip ~/.gradle/caches: a symbolic link, never followed\n",
+        "Home caches to remove: ",
+        "Then wait up to 60 s for Docker",
+        // The run: every folder set aside, uv, then the deletions
+        "Removing ~/.npm/_cacache (",
+        "  Removed 2 files (1.0KiB)\n",
+        "Deleting the 7 folders set aside (",
+        "Home caches cleaned: 8 (",
+        "Left alone because a program used them: 2\n",
+        "Cleanup completed successfully!",
+    ] {
+        assert_has(&stdout, line);
+    }
+    // Before Docker's prunes, after the preview; nothing is deleted before all is set aside
+    let removing = stdout.find("Removing ~/.npm/_cacache").unwrap();
+    assert!(stdout.find("Home caches to remove: ").unwrap() < removing);
+    let deleting = stdout.find("Deleting the 7 folders set aside").unwrap();
+    let last_set_aside = stdout.rfind("Removing ").unwrap();
+    assert!(last_set_aside < stdout.find("Running: uv").unwrap());
+    assert!(stdout.find("Running: uv").unwrap() < deleting);
+    assert!(deleting < stdout.find("Docker reclaimed: 120MB").unwrap());
+    assert_lacks(&stdout, "yarn");
+}
+
+#[test]
+fn the_scan_leaves_the_home_caches_and_programs_data_alone() {
+    let scratch = Scratch::new("home-scan");
+    // Installed tools and programs keep node_modules by a package.json too
+    for dir in [
+        "proj",
+        ".npm/_npx/3c4d",
+        ".config/tool",
+        "Library/pnpm/global/5",
+        "go/pkg/mod/example.com/m@v1.0.0",
+        "work/.mclean-removing-99-0",
+    ] {
+        put(&scratch.home(&format!("{dir}/package.json")));
+        put(&scratch.home(&format!("{dir}/node_modules/x/index.js")));
+    }
+    let home = fs::canonicalize(scratch.home("")).unwrap();
+    let before = scratch.listing();
+    let planned = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("Remove node_modules: "))
+            .filter_map(|rest| rest.rsplit_once(" (").map(|(path, _)| path.to_string()))
+            .collect()
+    };
+    // From the home folder: only the project's
+    let output = scratch
+        .mclean_at_home()
+        .arg("-n")
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = text(&output.stdout);
+    let project = home.join("proj/node_modules").display().to_string();
+    assert_eq!(planned(&stdout), [project]);
+    let skipped = format!(
+        "Not scanned: {0}/Library and the hidden folders in {0}, where programs keep their data\n",
+        home.display()
+    );
+    assert_has(&stdout, &skipped);
+    // The home caches go by their own rules
+    assert_has(&stdout, "Remove 1 folder in ~/.npm/_npx (");
+    assert_has(&stdout, "Remove ~/go/pkg/mod (");
+    assert_lacks(&stdout, ".mclean-removing-99-0");
+    // From inside a cache: nothing for the scan, with or without --fast
+    let inside = home.join(".npm/_npx/3c4d");
+    for args in [&["-n"][..], &["-n", "--fast"]] {
+        let output = scratch
+            .mclean_at_home()
+            .args(args)
+            .current_dir(&inside)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = text(&output.stdout);
+        let held = format!(
+            "Not scanned: {} is in the home cache {}, which the home caches below cover\n",
+            inside.display(),
+            home.join(".npm/_npx").display()
+        );
+        assert_has(&stdout, &held);
+        assert!(planned(&stdout).is_empty(), "{stdout}");
+        assert_lacks(&stdout, "--fast: not scanned");
+        assert_has(&stdout, "Remove 1 folder in ~/.npm/_npx (");
+    }
+    assert_eq!(scratch.listing(), before);
+}
+
+#[test]
+fn a_dry_run_lists_the_home_caches_in_both_modes_and_removes_none() {
+    let scratch = Scratch::new("home-dry-run");
+    let ps = scratch.home_caches();
+    let before = scratch.listing();
+    for args in [&["-n"][..], &["-n", "--fast"]] {
+        let output = scratch
+            .mclean_at_home()
+            .args(args)
+            .env("FAKE_PS", &ps)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = text(&output.stdout);
+        assert_has(&stdout, "Remove ~/.npm/_cacache (");
+        assert_has(
+            &stdout,
+            "Skip ~/.cargo/registry/src: in use by rustc (pid 40)",
+        );
+        assert_has(&stdout, "Dry run: nothing was removed.");
+    }
+    assert_eq!(scratch.listing(), before);
+    // ps for each preview; uv never
+    let preview = [PS, INSPECT, SYSTEM_DF, LIST];
+    assert_eq!(scratch.calls(), [preview, preview].concat());
+}
+
+#[test]
+fn without_ps_no_home_cache_goes() {
+    // ps fails for the preview: no cache is looked at
+    let scratch = Scratch::new("home-no-ps");
+    let ps = scratch.home_caches();
+    let before = scratch.listing();
+    let output = scratch
+        .mclean_at_home()
+        .arg("-y")
+        .env("FAKE_PS", &ps)
+        .env("FAKE_PS_FAILS_FROM", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert_has(
+        &stdout,
+        "Home caches skipped: cannot tell which programs use them: ",
+    );
+    assert_has(
+        &text(&output.stderr),
+        "Warning: cannot tell which programs use them: ",
+    );
+    assert_has(&stdout, "Cleanup completed with warnings (see above).");
+    assert_lacks(&stdout, "Home caches cleaned");
+    assert_eq!(scratch.listing(), before);
+    assert_eq!(scratch.calls(), [&[PS][..], &pruned_then(&[DF])].concat());
+
+    // ps fails right before the removals: all stay
+    let scratch = Scratch::new("home-ps-fails-later");
+    let ps = scratch.home_caches();
+    let before = scratch.listing();
+    let output = scratch
+        .mclean_at_home()
+        .arg("-y")
+        .env("FAKE_PS", &ps)
+        .env("FAKE_PS_FAILS_FROM", "2")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert_has(&stdout, "Remove ~/.npm/_cacache (");
+    assert_has(
+        &text(&output.stderr),
+        "Warning: home caches left alone: cannot tell which programs use them: ",
+    );
+    assert_has(&stdout, "Home caches cleaned: 0 (0 B)\n");
+    assert_lacks(&stdout, "Removing ~/");
+    assert_eq!(scratch.listing(), before);
+    let expected = [
+        PS,
+        INSPECT,
+        SYSTEM_DF,
+        LIST,
+        DF,
+        PS,
+        DF,
+        SYSTEM_PRUNE,
+        BUILDER_PRUNE,
+        DF,
+    ];
+    assert_eq!(scratch.calls(), expected);
+}
+
+#[test]
+fn home_cache_removals_count_toward_thinning() {
+    const GIB: u64 = 1 << 30;
+    let scratch = Scratch::new("home-thin");
+    put_clones(&scratch, &scratch.home(".npm/_cacache"), |each| {
+        (GIB - 1) / each + 1
+    });
+    let output = scratch
+        .mclean_at_home()
+        .arg("-y")
+        .env("FAKE_RECLAIMED", "0B")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = text(&output.stdout);
+    assert_has(&stdout, "Home caches cleaned: 1 (");
+    assert!(!scratch.home(".npm/_cacache").exists());
+    let expected = [
+        PS,
+        INSPECT,
+        SYSTEM_DF,
+        LIST,
+        DF,
+        PS,
+        DF,
+        SYSTEM_PRUNE,
+        BUILDER_PRUNE,
+        THIN,
+        LIST,
+        DF,
+    ];
+    assert_eq!(scratch.calls(), expected);
+    assert_has(&stdout, "Local snapshots left: 1");
+}
+
+#[test]
+fn only_an_absolute_home_is_used() {
+    let scratch = Scratch::new("home-relative");
+    // A relative HOME would be read from the start directory
+    put(&scratch.tree("home/.npm/_cacache/a"));
+    let before = scratch.listing();
+    for (home, why) in [
+        ("home", "HOME is not an absolute path: home"),
+        ("", "HOME is not set"),
+    ] {
+        let output = scratch
+            .mclean()
+            .arg("-y")
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_has(
+            &text(&output.stdout),
+            &format!("Home caches skipped: {why}\n"),
+        );
+    }
+    assert_eq!(scratch.listing(), before);
+    // Without a home folder ps is never asked
+    assert!(!scratch.calls().iter().any(|call| call == PS));
+    // With nothing else to do, a HOME that cannot be used is a reason, an unset one is not
+    for (home, nothing) in [
+        ("home", "Nothing to clean in what could be read.\n"),
+        ("", "Nothing to clean.\n"),
+    ] {
+        let output = scratch
+            .mclean()
+            .arg("-y")
+            .env("HOME", home)
+            .env("FAKE_SYSTEM_DF_FAILS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_has(&text(&output.stdout), nothing);
+    }
+    assert_eq!(scratch.listing(), before);
+}
+
+#[test]
+fn the_home_folders_volume_is_measured_when_the_start_is_elsewhere() {
+    let scratch = Scratch::new("home-volume");
+    put(&scratch.home(".npm/_cacache/x"));
+    let output = scratch
+        .mclean_at_home()
+        .current_dir("/dev")
+        .arg("-y")
+        .output()
+        .unwrap();
+    let stdout = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(!scratch.home(".npm/_cacache").exists());
+    let home = fs::canonicalize(scratch.root.join("home")).unwrap();
+    let df_home = format!("df -kP {}", home.display());
+    let calls = scratch.calls();
+    let measured = calls.iter().filter(|call| **call == df_home).count();
+    assert_eq!(measured, 2, "{calls:?}");
+    let line = format!("Free space on the volume of {}: ", home.display());
+    assert_has(&stdout, &line);
 }

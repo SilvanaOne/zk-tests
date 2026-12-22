@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
@@ -11,18 +12,24 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // println! and eprintln! that ignore a closed stream, so `mclean -y 2>&1 | head` cannot stop a
-// cleanup halfway, and that escape what a name could use to draw on the terminal
+// cleanup halfway, and that escape what a name could use to draw on the terminal. Inside held()
+// the lines wait, in order, until it returns.
 macro_rules! out {
     ($($arg:tt)*) => {{
-        let _ = writeln!(io::stdout(), "{}", printable(format_args!($($arg)*)));
+        emit(false, format_args!($($arg)*));
     }};
 }
 
 macro_rules! err {
     ($($arg:tt)*) => {{
-        let _ = writeln!(io::stderr(), "{}", printable(format_args!($($arg)*)));
+        emit(true, format_args!($($arg)*));
     }};
 }
+
+// The home caches and mclean info, after the macros they use
+mod caches;
+#[cfg(target_os = "macos")]
+mod info;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Files in logs/devnet, logs/testnet and logs/mainnet not modified for this long are removed
@@ -45,45 +52,93 @@ const PRUNE_LIMIT: Duration = Duration::from_mins(10);
 const THIN_LIMIT: Duration = Duration::from_mins(5);
 // How long to wait for a stopped command to go, or for output its own child keeps open
 const GRACE: Duration = Duration::from_secs(2);
+// After the prunes, macOS: free space is sampled this often while Docker returns what it pruned
+const DOCKER_POLL: Duration = Duration::from_secs(1);
+// Smaller changes in free space are other programs' noise: the least Docker must reclaim for a
+// wait, the most a settled free space may still rise, and the margin of the shortfall hint
+const DOCKER_NOISE: u64 = 64 << 20;
+// Docker Desktop's VM trims its disk about 10 s after a prune, and ext4 commits every 5 s
+const DOCKER_MIN: Duration = Duration::from_secs(15);
+// Space that has not started to arrive by then is not waited for
+const DOCKER_QUIET: Duration = Duration::from_secs(30);
+// The longest wait, counted from the end of the prunes
+const DOCKER_WAIT: Duration = Duration::from_secs(60);
+// Samples whose first and last must be within DOCKER_NOISE for free space to count as settled
+const DOCKER_SETTLE: usize = 5;
+const DOCKER_HINT: &str = "Docker may still be returning space, a local snapshot may hold it, or other programs wrote meanwhile; check later with df -h /";
 
 const USAGE: &str = "\
 Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]
+       mclean info [--all]
 
 Scans the current directory and everything below it, prints what it would do, and asks first.
 In this order, it:
   removes build directories: node_modules (not with --fast) and .next next to a package.json,
   target next to a Cargo.toml
-  removes every regular file older than 30 days (last modified), whatever its name, at any depth,
-  in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and FIFOs stay
-  on macOS, once 1 GiB or more was removed from the startup volume, thins local Time Machine
-  snapshots (they keep deleted files allocated), which can delete all of them
+  removes every regular file older than 30 days (last modified), whatever its name, at any
+  depth, in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and
+  FIFOs stay
+  removes the home caches programs download or rebuild when needed: npm's cache, the crates
+  Cargo unpacked, Go's modules and build cache, Homebrew's downloads, SP1's circuits, older
+  Pulumi plugins and more (mclean info lists them); each is skipped while a program uses it
   runs docker system prune -a -f, then docker builder prune -a -f on the builder of the current
   docker context, if its socket is this machine's (machine-wide; volumes are kept)
-A confirmed run on macOS prints the free space before and after. The preview asks Docker for its
-disk usage, which can wake Docker Desktop's VM.
+  on macOS, once the removals and Docker's prunes reach 1 GiB on the startup volume, thins local
+  Time Machine snapshots (they keep deleted files allocated), which can delete all of them
+  on macOS, waits up to 60 s for Docker to return the pruned space to macOS, and reports it
+A confirmed run on macOS prints the free space before and after, on the home folder's volume
+too if the caches are on another. The preview asks Docker for its disk usage, which can wake
+Docker Desktop's VM; ps says which programs run, before the preview and again before the caches
+go. ps sees no program inside a container: a cache counts as used by one only while the command
+that mounts it runs, not for a detached container. Mounting a folder holding the cache counts,
+as does mounting the home folder or a folder above it other than / with docker, podman, nerdctl,
+Lima's, colima, container, finch or cross.
 Sizes are allocated blocks at scan time, a hard-linked file once, only when all its links are
-removed. An APFS clone counts in full, as in du, though it shares its blocks, so the space freed
-can be a few percent less; the free space line shows the real gain.
-Symbolic links are never followed. The scan skips .git directories and other volumes mounted
-below it; a build directory is removed whole, with any .git or node_modules inside it.
+removed. An APFS clone counts in full, as in du, though it shares its blocks: pnpm's store and
+the node_modules it installs clone each other, so the space freed can be much less where such
+clones remain; the free space line shows the real gain.
+Symbolic links are never followed. The scan skips .git directories, app bundles and other
+volumes mounted below it. A build directory goes whole, with any .git or node_modules inside it.
+It leaves the home caches to their own step, and in a home folder (HOME, or the one the user
+database gives the folder's owner) it skips Library and the hidden folders, where programs keep
+their data.
 Run it at or above a logs directory: from inside logs/devnet it finds none of those files.
+
+mclean info reports what fills this Mac's disk and what else could be freed by hand. It removes
+and changes nothing, and runs only read-only commands (diskutil, sysctl, hdiutil, defaults,
+tmutil, docker context inspect, docker system df). It skips the folders macOS asks about, except
+the one holding the current directory when run in a terminal (macOS may ask once); --all
+measures them too.
 
 Options:
   -n, --dry-run  Print the plan and exit; remove nothing (wins over --yes)
   -y, --yes      Do all of it without asking
       --fast     Keep node_modules unscanned, except in a .next, target or log folder it cleans
+      --all      With info: also measure the folders macOS asks about (needs a terminal)
   -h, --help     Print this help
   -V, --version  Print the version
 
 Exit status: 0 done, nothing to do, or a dry run; 1 a removal failed, the answer was not
-yes, or the current directory cannot be read; 2 bad arguments.
+yes, or the current directory cannot be read (info: the home folder); 2 bad arguments.
 ";
 
 #[derive(Debug, PartialEq)]
 enum Mode {
     Clean(Confirm, Modules),
+    // mclean info: a read-only report of what fills the disk
+    Info(Scope),
     Help,
     Version,
+}
+
+// What mclean info measures
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    // All but the folders macOS asks about, except the one holding the current directory, in a
+    // terminal
+    Default,
+    // Those too (--all)
+    All,
 }
 
 // What happens once the plan is printed
@@ -146,6 +201,260 @@ struct Plan {
     // met, none of them sized
     modules: Modules,
     kept_modules: u32,
+    // Where the walk does not go; why it did not start, the start being in a home cache or in a
+    // folder set aside; and the home folders whose Library and hidden folders it passed by
+    avoid: Avoid,
+    held: Option<String>,
+    passed_homes: Vec<PathBuf>,
+}
+
+// Where the scan does not go. The home caches: their own step cleans HOME's, whatever it decides
+// about each. In a home folder, its Library and hidden folders: programs keep their data in them,
+// and tools they install keep node_modules by a package.json. A home folder is HOME, or the one
+// the user database gives a folder's owner: run as root (sudo -i, su), HOME is root's, and a walk
+// from /Users passes every user's.
+struct Avoid {
+    // The home caches' roots by id, each with the index of its home folder
+    caches: HashMap<(u64, u64), usize>,
+    // The home folders known so far: ids and real paths
+    homes: Vec<((u64, u64), PathBuf)>,
+    // HOME's, whose caches the caches step cleans
+    cleaned: Option<(u64, u64)>,
+    // Each owner's home folder in the user database, looked up when the walk first meets a folder
+    // they own, so no folder the walk never reaches is read
+    owners: HashMap<u32, Option<(u64, u64)>>,
+    database: fn(u32) -> Option<PathBuf>,
+}
+
+impl Default for Avoid {
+    fn default() -> Avoid {
+        Avoid {
+            caches: HashMap::new(),
+            homes: Vec::new(),
+            cleaned: None,
+            owners: HashMap::new(),
+            database: database_home,
+        }
+    }
+}
+
+impl Avoid {
+    // From HOME's real path, if set. A path the walk builds can name the same folder another way:
+    // folders are compared by device and inode.
+    fn new(home: Option<&Path>) -> Avoid {
+        let mut avoid = Avoid::default();
+        avoid.cleaned = home.and_then(|home| avoid.add(home));
+        avoid
+    }
+
+    // A home folder with its caches' roots, once; its id
+    fn add(&mut self, home: &Path) -> Option<(u64, u64)> {
+        let id = folder_id(home)?;
+        if !self.homes.iter().any(|(seen, _)| *seen == id) {
+            let index = self.homes.len();
+            for root in caches::roots(home) {
+                if let Some(root) = folder_id(&root) {
+                    self.caches.entry(root).or_insert(index);
+                }
+            }
+            self.homes.push((id, home.to_path_buf()));
+        }
+        Some(id)
+    }
+
+    // The home folder dir is, if it is one: HOME's, or its owner's, whose home must be theirs too
+    fn home_at(&mut self, meta: &fs::Metadata) -> Option<&Path> {
+        let owner = meta.uid();
+        if !self.owners.contains_key(&owner) {
+            let id = owned_home(owner, (self.database)(owner)).and_then(|home| self.add(&home));
+            self.owners.insert(owner, id);
+        }
+        let id = file_id(meta);
+        self.homes
+            .iter()
+            .find(|(home, _)| *home == id)
+            .map(|(_, home)| home.as_path())
+    }
+
+    // Why a walk from start would plan what another step handles: start is in a home cache, or in a
+    // folder an mclean run set aside to delete. start is a real path: each folder above it is one.
+    fn holding(&mut self, start: &Path) -> Option<String> {
+        let folders: Vec<(&Path, Option<fs::Metadata>)> = start
+            .ancestors()
+            .map(|folder| (folder, fs::symlink_metadata(folder).ok()))
+            .collect();
+        // The home folders above start first: a cache is below its home folder
+        for meta in folders.iter().filter_map(|(_, meta)| meta.as_ref()) {
+            self.home_at(meta);
+        }
+        for (folder, meta) in &folders {
+            let name = folder.file_name()?;
+            if caches::is_aside(name) {
+                return Some(format!(
+                    "{} is in {}, which an mclean run set aside to delete",
+                    start.display(),
+                    folder.display()
+                ));
+            }
+            let found = meta
+                .as_ref()
+                .and_then(|meta| self.caches.get(&file_id(meta)));
+            if let Some(&index) = found {
+                let (id, home) = &self.homes[index];
+                return Some(if self.cleaned == Some(*id) {
+                    format!(
+                        "{} is in the home cache {}, which the home caches below cover",
+                        start.display(),
+                        folder.display()
+                    )
+                } else {
+                    format!(
+                        "{} is in the home cache {}, which only a run with HOME={} cleans",
+                        start.display(),
+                        folder.display(),
+                        home.display()
+                    )
+                });
+            }
+        }
+        None
+    }
+}
+
+// The real path of a user's home folder, if it is a folder they own: the user database gives
+// system users folders such as /var/empty
+fn owned_home(owner: u32, home: Option<PathBuf>) -> Option<PathBuf> {
+    let home = fs::canonicalize(home?).ok()?;
+    fs::symlink_metadata(&home)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == owner)
+        .then_some(home)
+}
+
+// A directory's device and inode, not following a symlink
+fn folder_id(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|meta| file_id(&meta))
+}
+
+// An app bundle: a folder named *.app whose listing holds exactly Contents, with the Info.plist
+// every macOS app has. A project named like a domain (notes.app) is none, with a contents folder
+// on a case-insensitive volume too.
+pub(crate) fn is_app_bundle(path: &Path, name: &OsStr) -> bool {
+    name.as_encoded_bytes().ends_with(b".app")
+        && fs::read_dir(path).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.file_name() == "Contents" && entry.file_type().is_ok_and(|t| t.is_dir())
+                })
+            })
+        })
+        && fs::symlink_metadata(path.join("Contents/Info.plist")).is_ok_and(|meta| meta.is_file())
+}
+
+// macOS's Data volume, which / shows through firmlinks
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+// Whether a folder of the Data volume is one / shows through a firmlink (/Users, /usr/local): a
+// walk from / meets it there
+fn firmlinked(path: &Path, meta: &fs::Metadata) -> bool {
+    shown_at(Path::new("/"), Path::new(DATA_VOLUME), path, meta)
+}
+
+// Whether a folder in data is the same folder, by device and inode, at the same path below root,
+// reached through no symbolic link: one a link at root points to (synthetic.conf, /home) is
+// walked in data, since the walk never follows links
+fn shown_at(root: &Path, data: &Path, path: &Path, meta: &fs::Metadata) -> bool {
+    let Ok(rest) = path.strip_prefix(data) else {
+        return false;
+    };
+    if rest.as_os_str().is_empty() {
+        return false;
+    }
+    let shown = root.join(rest);
+    fs::symlink_metadata(&shown).is_ok_and(|other| file_id(&other) == file_id(meta))
+        && shown
+            .parent()
+            .is_some_and(|up| fs::canonicalize(up).is_ok_and(|real| real == up))
+}
+
+// What the removals freed off the startup volume, which thinning cannot return: the files' bytes
+// when the start directory is elsewhere, the home caches' when the home folder is
+fn off_startup(outcome: &Outcome, thin_here: bool, home_here: bool) -> u64 {
+    let caches = outcome.caches.bytes;
+    let files = outcome.removed_bytes() - caches;
+    let mut off = 0;
+    if !thin_here {
+        off += files;
+    }
+    if !home_here {
+        off += caches;
+    }
+    off
+}
+
+// The home folder the user database gives a user, which login sets HOME to
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn database_home(uid: u32) -> Option<PathBuf> {
+    use std::ffi::{CStr, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    // struct passwd
+    #[repr(C)]
+    struct Passwd {
+        name: *mut c_char,
+        password: *mut c_char,
+        uid: u32,
+        gid: u32,
+        #[cfg(target_os = "macos")]
+        change: i64,
+        #[cfg(target_os = "macos")]
+        class: *mut c_char,
+        gecos: *mut c_char,
+        dir: *mut c_char,
+        shell: *mut c_char,
+        #[cfg(target_os = "macos")]
+        expire: i64,
+    }
+    unsafe extern "C" {
+        unsafe fn getpwuid_r(
+            uid: u32,
+            entry: *mut Passwd,
+            buffer: *mut c_char,
+            size: usize,
+            result: *mut *mut Passwd,
+        ) -> c_int;
+    }
+    let mut buffer: Vec<c_char> = vec![0; 1 << 14];
+    let mut entry = std::mem::MaybeUninit::<Passwd>::uninit();
+    let mut result: *mut Passwd = std::ptr::null_mut();
+    // SAFETY: entry, buffer and result are valid for writes, and buffer's size is passed with it
+    let code = unsafe {
+        getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: result points to entry, which getpwuid_r filled; its strings are in buffer, alive
+    let dir = unsafe { (*result).dir };
+    if dir.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated string in buffer
+    let dir = unsafe { CStr::from_ptr(dir) }.to_bytes();
+    let dir = Path::new(OsStr::from_bytes(dir));
+    dir.is_absolute().then(|| dir.to_path_buf())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn database_home(_: u32) -> Option<PathBuf> {
+    None
 }
 
 // Files with more than one hard link met while sizing the plan, by (device, inode)
@@ -187,14 +496,56 @@ struct Outcome {
     next_dirs: Tally,
     target_dirs: Tally,
     old_logs: Tally,
+    // Home caches cleaned and what they freed, and caches or parts of them a program used by the
+    // time of the removal, left alone
+    caches: Tally,
+    in_use: u32,
+    // What was removed off the startup volume, whose space thinning cannot return
+    off_startup: u64,
     // Planned items that changed or went away between the scan and their removal
     skipped: u32,
     // "path: error" for each removal that failed; any of them makes the exit code 1
     failures: Vec<String>,
-    // A prune reported reclaiming something
-    docker_freed: bool,
+    // What the prunes reclaimed by Docker's own count, the sizes mclean could read added up, and
+    // whether one printed a size it could not read. A prune that failed adds nothing.
+    docker_reclaimed: u64,
+    docker_unreadable: bool,
     // Scan, Docker and tmutil problems: reported, never failures
     warnings: u32,
+}
+
+// Runs a read-only command and returns what it printed, or why it failed: run with PROBE_LIMIT, or
+// canned output in tests
+type Probe<'a> = dyn Fn(&str, &[&str]) -> Result<String, String> + Sync + 'a;
+
+// The wait for the space Docker's prunes free: Docker Desktop returns it to macOS seconds after a
+// prune, as its VM trims its disk image, and only free space shows it
+#[derive(Debug, PartialEq)]
+struct Wait {
+    // Free bytes right before the prunes
+    base: u64,
+    // Docker's count, as in Outcome
+    reclaimed: u64,
+    unreadable: bool,
+    // Thinning ran after the prunes, so part of a rise can be its
+    thinning: bool,
+    // What thinning returns besides Docker's space: the removed bytes, when a local snapshot held
+    // them, else 0
+    thinned: u64,
+    // How long the wait lasts at least before reaching the expected rise ends it: thinning can
+    // return more than expected at once, before Docker's share arrives
+    floor: Duration,
+}
+
+// Why a wait ended
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WaitEnd {
+    // Free space rose by 90% of what was expected
+    Reached,
+    // Free space stopped rising
+    Settled,
+    // DOCKER_WAIT passed
+    Limit,
 }
 
 impl Kind {
@@ -243,6 +594,12 @@ impl Outcome {
             + self.next_dirs.bytes
             + self.target_dirs.bytes
             + self.old_logs.bytes
+            + self.caches.bytes
+    }
+
+    // What was removed on the startup volume: what thinning can return
+    fn startup_bytes(&self) -> u64 {
+        self.removed_bytes().saturating_sub(self.off_startup)
     }
 
     fn fail(&mut self, path: &Path, error: impl fmt::Display) {
@@ -260,6 +617,8 @@ fn main() -> ExitCode {
     // Arguments first: a typo or a path exits 2 before anything is read
     let (confirm, modules) = match parse_args(std::env::args_os().skip(1)) {
         Ok(Mode::Clean(confirm, modules)) => (confirm, modules),
+        // Before the current directory is read: info measures more than it
+        Ok(Mode::Info(scope)) => return info_main(scope),
         Ok(Mode::Help) => {
             out!("mclean {VERSION}");
             let _ = write!(io::stdout(), "{USAGE}");
@@ -298,22 +657,47 @@ fn main() -> ExitCode {
         start.display()
     );
 
-    // Scan: read-only, builds the plan. The files print first: a hung docker cannot hide them.
+    // Scan: read-only, builds the plan. The home caches are sized beside the scan: both mostly wait
+    // for the disk. The files print first: a hung docker cannot hide them.
     let macos = cfg!(target_os = "macos");
     let cutoff = log_cutoff(SystemTime::now());
-    let plan = plan_cleanup(&start, cutoff, modules);
+    let path_var = std::env::var_os("PATH");
+    let ps = || probe("ps", &caches::PS_ARGS);
+    let home = caches::home_folder();
+    // The scan leaves the home caches to their own step, whatever it decides about each, and the
+    // programs' data in each home folder alone
+    let avoid = Avoid::new(home.as_ref().ok().map(|home| home.path.as_path()));
+    let (plan, caches) = thread::scope(|threads| {
+        let sizing = threads.spawn(|| caches::plan(home, ps, path_var.as_deref(), cutoff));
+        let plan = plan_cleanup(&start, cutoff, modules, avoid);
+        (plan, sizing.join())
+    });
+    let caches = caches.unwrap_or_else(|_| caches::CachePlan::failed());
     print_file_plan(&plan);
+    caches::print_plan(&caches);
     out!("Checking Docker and local snapshots...");
-    let docker = docker_preview();
+    let docker = docker_preview(&probe);
+    // Thinning returns what is removed on the startup volume: below the start directory, in the
+    // home folder, or both
     let thin_here = macos && on_startup_volume(&start);
-    let snapshots = thin_here.then(list_snapshots);
-    if macos {
-        print_thin_plan(&plan, snapshots.as_ref());
-    }
+    let home_here = macos && caches.home.as_deref().is_some_and(on_startup_volume);
+    let snapshots = (thin_here || home_here).then(|| list_snapshots(&probe));
+    // In the order they run
     print_docker_plan(&docker);
+    if macos {
+        let files = if thin_here {
+            plan.dir_bytes() + plan.log_bytes()
+        } else {
+            0
+        };
+        let home = if home_here { caches.bytes() } else { 0 };
+        // The wait measures the start directory's volume
+        let wait = thin_here && docker.is_ok();
+        print_thin_plan(files + home, snapshots.as_ref(), docker.is_ok(), wait);
+    }
 
-    if plan.dirs.is_empty() && plan.logs.is_empty() && docker.is_err() {
-        if plan.warnings > 0 {
+    if plan.dirs.is_empty() && plan.logs.is_empty() && !caches.has_work() && docker.is_err() {
+        if plan.warnings + caches.warnings > 0 {
             out!("Nothing to clean in what could be read.");
         } else {
             out!("Nothing to clean.");
@@ -333,17 +717,26 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Execute: removals, then on macOS snapshot thinning, which returns their space, then Docker,
-    // and the free space gained. Each step reports as it ends: a later one can take minutes.
+    // Execute: removals, the home caches, then Docker, then on macOS snapshot thinning, which
+    // returns the space of all of them, a wait for Docker's share, and the free space gained. Each
+    // step reports as it ends: a later one can take minutes.
     let free_before = macos.then(free_space);
+    // The home caches free space on the home folder's volume: measured too when that is another
+    let home_volume = caches
+        .home
+        .as_deref()
+        .filter(|home| macos && caches.has_work() && !same_volume(home, &start));
+    let home_before = home_volume.map(free_space_at);
     let mut outcome = execute(&plan);
-    outcome.warnings += plan.warnings + u32::from(matches!(snapshots, Some(Err(_))));
-    print_removals(&outcome, &plan);
-    let left = if thin_here && outcome.removed_bytes() >= THIN_MIN_BYTES {
-        thin_snapshots(&mut outcome)
-    } else {
-        snapshots.and_then(Result::ok)
-    };
+    caches::execute(&caches, ps, &mut outcome);
+    outcome.off_startup += off_startup(&outcome, thin_here, home_here);
+    outcome.warnings +=
+        plan.warnings + caches.warnings + u32::from(matches!(snapshots, Some(Err(_))));
+    print_removals(&outcome, &plan, &caches);
+    // What the wait compares with: a df that fails here only means no wait
+    let base = (thin_here && docker.is_ok())
+        .then(free_space)
+        .and_then(Result::ok);
     match &docker {
         Ok(docker) => prune_docker(&docker.context, &mut outcome),
         Err(e) => {
@@ -351,16 +744,33 @@ fn main() -> ExitCode {
             outcome.warnings += 1;
         }
     }
+    let pruned = Instant::now();
+    let freed = outcome
+        .startup_bytes()
+        .saturating_add(outcome.docker_reclaimed);
+    let due = (thin_here || home_here) && freed >= THIN_MIN_BYTES;
+    let thinned = due && thin_snapshots(&mut outcome);
+    let holding = snapshots
+        .as_ref()
+        .and_then(|listed| listed.as_ref().ok())
+        .is_some_and(|names| snapshots_holding_files(names) > 0);
+    match Wait::new(base, &outcome, thinned, holding) {
+        Ok(wait) => wait_and_report(&wait, pruned),
+        Err(Some(line)) => out!("{line}"),
+        Err(None) => {}
+    }
+    let left = if due {
+        snapshots_left(&mut outcome)
+    } else {
+        snapshots.and_then(Result::ok)
+    };
     print_status(&outcome);
     if let Some(before) = free_before {
-        let after = free_space();
-        let measured = before.is_ok() && after.is_ok();
-        print_free_space(before, after);
-        if measured && outcome.docker_freed {
-            out!(
-                "Docker's share is not in that figure yet: Docker Desktop returns it about 20 s after a prune."
-            );
-        }
+        print_free_space("Free space", before, free_space());
+    }
+    if let (Some(home), Some(before)) = (home_volume, home_before) {
+        let label = format!("Free space on the volume of {}", home.display());
+        print_free_space(&label, before, free_space_at(home));
     }
     if let Some(names) = &left {
         print_thin_hint(names);
@@ -372,14 +782,27 @@ fn main() -> ExitCode {
     }
 }
 
-// Flags only. Anything else, a path included, is an error before anything is scanned, so a typo
-// can never start a cleanup.
+#[cfg(target_os = "macos")]
+fn info_main(scope: Scope) -> ExitCode {
+    info::main(scope)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn info_main(_: Scope) -> ExitCode {
+    err!("mclean: mclean info needs macOS");
+    ExitCode::from(2)
+}
+
+// Flags and the word info. Anything else, a path included, is an error before anything is
+// scanned, so a typo can never start a cleanup.
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> {
     let mut dry_run = false;
     let mut yes = false;
     let mut fast = false;
     let mut help = false;
     let mut version = false;
+    let mut info = false;
+    let mut all = false;
     for arg in args {
         match arg.to_str() {
             Some("-n" | "--dry-run") => dry_run = true,
@@ -388,15 +811,24 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
             Some("--fast") => fast = true,
             Some("-h" | "--help") => help = true,
             Some("-V" | "--version") => version = true,
+            Some("info") => info = true,
+            Some("--all") => all = true,
             _ => return Err(format!("unknown argument '{}'", arg.display())),
         }
     }
     let modules = if fast { Modules::Keep } else { Modules::Remove };
-    // --help, then --version, win over a run; --dry-run wins over --yes; --fast goes with each
+    // --help, then --version, win over a run; --dry-run wins over --yes; --fast goes with each.
+    // info only reports: a flag of a cleanup with it, or --all without it, is a mistake.
     let mode = if help {
         Mode::Help
     } else if version {
         Mode::Version
+    } else if info && (dry_run || yes || fast) {
+        return Err("info only reports: it takes no -n, -y or --fast".to_string());
+    } else if info {
+        Mode::Info(if all { Scope::All } else { Scope::Default })
+    } else if all {
+        return Err("--all goes only with info".to_string());
     } else if dry_run {
         Mode::Clean(Confirm::DryRun, modules)
     } else if yes {
@@ -409,8 +841,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
 
 // Walks dir and plans what to remove. It only reads: an unreadable directory is a warning and the
 // walk goes on.
-fn scan_directory(dir: &Path, cutoff: SystemTime, plan: &mut Plan) {
+fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mut Plan) {
     let in_logs = dir.file_name().is_some_and(|name| name == "logs");
+    let at_home = plan.avoid.home_at(meta).map(Path::to_path_buf);
     let entries = read_entries(dir, &mut plan.warnings);
     // A manifest is a regular file of exactly this name, from the listing: a stat would follow a
     // symlink, and on a case-insensitive volume also accept cargo.toml
@@ -424,11 +857,26 @@ fn scan_directory(dir: &Path, cutoff: SystemTime, plan: &mut Plan) {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        let file_name = entry.file_name();
+        // A folder mclean set aside is being deleted, or the home caches step deletes it
+        if caches::is_aside(&file_name) {
+            continue;
+        }
+        // Programs keep their data, and tools they installed, in these: a node_modules there is no
+        // build output
+        if let Some(home) = &at_home
+            && (file_name == "Library" || file_name.as_encoded_bytes().starts_with(b"."))
+        {
+            if !plan.passed_homes.contains(home) {
+                plan.passed_homes.push(home.clone());
+            }
+            continue;
+        }
         // --fast keeps every node_modules the walk meets, with or without a package.json, and never
         // opens one, so nothing below one is found. The checks below guard what is entered or
         // removed: a kept one on another volume, gone since the listing, or that cannot be stat'ed
         // needs no warning.
-        if plan.modules == Modules::Keep && entry.file_name() == "node_modules" {
+        if plan.modules == Modules::Keep && file_name == "node_modules" {
             plan.kept_modules += 1;
             continue;
         }
@@ -450,7 +898,18 @@ fn scan_directory(dir: &Path, cutoff: SystemTime, plan: &mut Plan) {
             warn_other_volume(&path, &mut plan.warnings);
             continue;
         }
-        let file_name = entry.file_name();
+        // A home cache: its own step cleans it, by its own rules
+        if plan.avoid.caches.contains_key(&file_id(&meta)) {
+            continue;
+        }
+        // An app bundle: what is in it is the app's
+        if is_app_bundle(&path, &file_name) {
+            continue;
+        }
+        // From /, a folder of macOS's Data volume / shows: the walk meets it there
+        if plan.start == Path::new("/") && firmlinked(&path, &meta) {
+            continue;
+        }
         // node_modules and .next next to a package.json, target next to a Cargo.toml, and the
         // devnet, testnet and mainnet folders directly inside a logs directory
         let kind = match &*file_name.to_string_lossy() {
@@ -464,7 +923,7 @@ fn scan_directory(dir: &Path, cutoff: SystemTime, plan: &mut Plan) {
             }
             _ => {
                 // Recursively process subdirectories
-                scan_directory(&path, cutoff, plan);
+                scan_directory(&path, &meta, cutoff, plan);
                 continue;
             }
         };
@@ -674,18 +1133,24 @@ fn settle_shared(plan: &mut Plan) {
 // Scans start and sizes what it plans to remove. With Modules::Keep (--fast) the walk enters no
 // node_modules; a .next or target is still sized and removed whole, and the log folders never see
 // the flag, so their rule stays age only.
-fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules) -> Plan {
+fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid) -> Plan {
     let mut plan = Plan {
         start: start.to_path_buf(),
         modules,
+        avoid,
         ..Plan::default()
     };
+    // A start inside a home cache, or a folder set aside, is the home caches step's
+    plan.held = plan.avoid.holding(start);
+    if plan.held.is_some() {
+        return plan;
+    }
     // A start inside a node_modules is all node_modules: --fast reads nothing below it
     if modules == Modules::Keep && in_node_modules(start) {
         return plan;
     }
-    match fs::metadata(start) {
-        Ok(meta) => plan.dev = meta.dev(),
+    let meta = match fs::metadata(start) {
+        Ok(meta) => meta,
         Err(e) => {
             warn(
                 &mut plan.warnings,
@@ -693,8 +1158,9 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules) -> Plan {
             );
             return plan;
         }
-    }
-    scan_directory(start, cutoff, &mut plan);
+    };
+    plan.dev = meta.dev();
+    scan_directory(start, &meta, cutoff, &mut plan);
     settle_shared(&mut plan);
     plan
 }
@@ -707,13 +1173,18 @@ fn in_node_modules(dir: &Path) -> bool {
         .any(|part| part.as_os_str() == "node_modules")
 }
 
+// A read-only command, stopped at PROBE_LIMIT
+fn probe(program: &str, args: &[&str]) -> Result<String, String> {
+    run(program, args, PROBE_LIMIT)
+}
+
 // Read-only: the current docker context, if its socket is this machine's and its daemon answers,
 // with the daemon's disk usage. The error says why the Docker step is skipped.
-fn docker_preview() -> Result<DockerPlan, String> {
-    let context = run("docker", &CONTEXT_INSPECT, PROBE_LIMIT)?;
+fn docker_preview(probe: &Probe<'_>) -> Result<DockerPlan, String> {
+    let context = probe("docker", &CONTEXT_INSPECT)?;
     let home = std::env::home_dir().unwrap_or_default();
     let (name, host) = local_context(&context, &home)?;
-    let usage = run("docker", &["--context", name, "system", "df"], PROBE_LIMIT)?;
+    let usage = probe("docker", &["--context", name, "system", "df"])?;
     Ok(DockerPlan {
         context: name.to_string(),
         host: host.to_string(),
@@ -740,8 +1211,8 @@ fn local_context<'a>(inspect: &'a str, home: &Path) -> Result<(&'a str, &'a str)
 }
 
 // macOS: the local Time Machine snapshots of the startup volume
-fn list_snapshots() -> Result<Vec<String>, String> {
-    let output = run("tmutil", &["listlocalsnapshots", "/"], PROBE_LIMIT)?;
+fn list_snapshots(probe: &Probe<'_>) -> Result<Vec<String>, String> {
+    let output = probe("tmutil", &["listlocalsnapshots", "/"])?;
     Ok(snapshot_names(&output))
 }
 
@@ -758,6 +1229,16 @@ fn on_startup_volume(dir: &Path) -> bool {
 fn print_file_plan(plan: &Plan) {
     out!("");
     out!("Plan (nothing has been removed yet):");
+    if let Some(why) = &plan.held {
+        out!("Not scanned: {why}");
+    }
+    for home in &plan.passed_homes {
+        out!(
+            "Not scanned: {}/Library and the hidden folders in {}, where programs keep their data",
+            home.display(),
+            home.display()
+        );
+    }
     for dir in &plan.dirs {
         out!(
             "Remove {}: {} ({})",
@@ -776,7 +1257,7 @@ fn print_file_plan(plan: &Plan) {
     }
     // Counted, never listed or sized: a list would push the Remove lines off screen, and a size
     // needs the walk --fast skips
-    if plan.modules == Modules::Keep {
+    if plan.modules == Modules::Keep && plan.held.is_none() {
         if in_node_modules(&plan.start) {
             out!(
                 "Keep {}: it is part of a node_modules (--fast: not scanned)",
@@ -803,8 +1284,15 @@ fn print_file_plan(plan: &Plan) {
     }
 }
 
-// macOS: the thinning step of the plan. No snapshots listed means this is not the startup volume.
-fn print_thin_plan(plan: &Plan, snapshots: Option<&Result<Vec<String>, String>>) {
+// macOS: the thinning step of the plan, and with Docker the wait for its space. planned: what the
+// plan removes on the startup volume. No snapshots listed means neither this directory nor the
+// home folder is on it.
+fn print_thin_plan(
+    planned: u64,
+    snapshots: Option<&Result<Vec<String>, String>>,
+    docker: bool,
+    wait: bool,
+) {
     let Some(snapshots) = snapshots else {
         out!("No thinning: this directory is not on the startup volume");
         return;
@@ -813,11 +1301,27 @@ fn print_thin_plan(plan: &Plan, snapshots: Option<&Result<Vec<String>, String>>)
         Ok(names) => out!("Time Machine: {} local snapshot(s) of /", names.len()),
         Err(e) => err!("Warning: cannot list local snapshots: {e}"),
     }
-    if plan.dir_bytes() + plan.log_bytes() >= THIN_MIN_BYTES {
+    let thin = format!(
+        "run: tmutil {} (may delete every local snapshot of /, oldest first, until 100 GB more is free)",
+        THIN_ARGS.join(" ")
+    );
+    // What Docker's prunes free is known only once they ran
+    if docker {
         out!(
-            "Then, if {} or more was removed, run: tmutil {} (may delete every local snapshot of /, oldest first, until 100 GB more is free)",
-            format_size(THIN_MIN_BYTES),
-            THIN_ARGS.join(" ")
+            "Then, if the removals and Docker's prunes free {} or more, {thin}",
+            format_size(THIN_MIN_BYTES)
+        );
+        if wait {
+            out!(
+                "Then wait up to {} s for Docker to return the pruned space to macOS (skipped if Docker frees under {}, or if local snapshots hold it and none are thinned)",
+                DOCKER_WAIT.as_secs(),
+                format_size(DOCKER_NOISE)
+            );
+        }
+    } else if planned >= THIN_MIN_BYTES {
+        out!(
+            "Then, if {} or more was removed, {thin}",
+            format_size(THIN_MIN_BYTES)
         );
     } else {
         out!(
@@ -937,11 +1441,14 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
         );
         // That removal can take minutes, and the path may name something else by now
         if !recheck(&dir.path, start, same_dir, outcome) {
-            outcome.tally(dir.kind).bytes += dir.size.saturating_sub(left_behind(dir));
+            let left = left_behind(&dir.path, dir.id, dir.size);
+            outcome.tally(dir.kind).bytes += dir.size.saturating_sub(left);
             return;
         }
         if let Err(e2) = force_remove_dir(&dir.path) {
-            let freed = dir.size.saturating_sub(left_behind(dir));
+            let freed = dir
+                .size
+                .saturating_sub(left_behind(&dir.path, dir.id, dir.size));
             outcome.tally(dir.kind).bytes += freed;
             let note = if freed > 0 {
                 format!(" (partly removed: {} went)", format_size(freed))
@@ -957,26 +1464,30 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
     tally.bytes += dir.size;
 }
 
-// After a failed removal: what is left of dir, counted as the scan counted it. A path that is gone
-// left nothing; anything that cannot be checked claims nothing went.
-fn left_behind(dir: &BuildDir) -> u64 {
-    let meta = match fs::symlink_metadata(&dir.path) {
-        Ok(meta) if meta.is_dir() && file_id(&meta) == dir.id => meta,
+// After a failed removal: what is left of the folder at path (device and inode id, size bytes when
+// planned), counted as the scan counted it. A path that is gone left nothing; anything that cannot
+// be checked claims nothing went.
+fn left_behind(path: &Path, id: (u64, u64), size: u64) -> u64 {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && file_id(&meta) == id => meta,
         Err(e) if gone(&e) => return 0,
-        _ => return dir.size,
+        _ => return size,
     };
-    let mut shared = SharedInodes::new();
     let mut warnings = 0;
-    let owner = Owner::Dir(0);
-    let Some(contents) = dir_size(&dir.path, meta.dev(), owner, &mut shared, &mut warnings) else {
-        return dir.size;
-    };
+    tree_bytes(path, &meta, &mut warnings).unwrap_or(size)
+}
+
+// A folder's allocated bytes with everything in it, meta its lstat: a hard-linked file counts only
+// if all its links are inside. None if another volume is mounted inside it.
+fn tree_bytes(path: &Path, meta: &fs::Metadata, warnings: &mut u32) -> Option<u64> {
+    let mut shared = SharedInodes::new();
+    let contents = dir_size(path, meta.dev(), Owner::Dir(0), &mut shared, warnings)?;
     let linked: u64 = shared
         .values()
         .filter(|file| file.links_seen >= file.links)
         .map(|file| file.bytes)
         .sum();
-    disk_bytes(&meta) + contents + linked
+    Some(disk_bytes(meta) + contents + linked)
 }
 
 fn remove_log(file: &LogFile, start: &Path, outcome: &mut Outcome) {
@@ -1079,15 +1590,21 @@ fn prune_args(context: &str) -> [Vec<&str>; 2] {
     ]
 }
 
-// Runs both prunes and reports the size each one reclaimed; a failure is a warning
+// Runs both prunes and reports the size each one reclaimed, adding up the sizes it can read; a
+// failure is a warning and adds nothing
 fn prune_docker(context: &str, outcome: &mut Outcome) {
     for args in prune_args(context) {
         out!("Running: docker {}", args.join(" "));
         match run("docker", &args, PRUNE_LIMIT) {
             Ok(output) => {
-                let total = docker_total(&output).unwrap_or("unknown");
-                out!("Docker reclaimed: {total}");
-                outcome.docker_freed |= !matches!(total, "0B" | "unknown");
+                let total = docker_total(&output);
+                out!("Docker reclaimed: {}", total.unwrap_or("unknown"));
+                match total.and_then(docker_bytes) {
+                    Some(bytes) => {
+                        outcome.docker_reclaimed = outcome.docker_reclaimed.saturating_add(bytes);
+                    }
+                    None => outcome.docker_unreadable = true,
+                }
             }
             Err(e) => warn(&mut outcome.warnings, &e),
         }
@@ -1101,18 +1618,56 @@ fn docker_total(output: &str) -> Option<&str> {
     line.split_once(':').map(|(_, size)| size.trim())
 }
 
+// The bytes in a size as Docker prints it: decimal units ("1.2GB" is 1.2e9 bytes, "2.1kB" 2100),
+// binary ones read too. None for anything else, a size below zero, or one beyond u64.
+fn docker_bytes(size: &str) -> Option<u64> {
+    let size = size.trim();
+    let number_end = size
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(size.len());
+    let (number, unit) = size.split_at(number_end);
+    let unit: f64 = match unit.trim_start() {
+        "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "PB" => 1e15,
+        "EB" => 1e18,
+        "KiB" => 1024.0,
+        "MiB" => 1_048_576.0,
+        "GiB" => 1_073_741_824.0,
+        "TiB" => 1_099_511_627_776.0,
+        _ => return None,
+    };
+    let bytes = (number.parse::<f64>().ok()? * unit).round();
+    // 2^64: u64::MAX as f64 rounds up to it
+    (bytes.is_finite() && (0.0..18_446_744_073_709_551_616.0).contains(&bytes))
+        .then_some(bytes as u64)
+}
+
 // macOS: deleted files stay allocated while a local snapshot holds them, and thinning gives that
-// space back. Then lists the snapshots left, and returns them if that worked.
-fn thin_snapshots(outcome: &mut Outcome) -> Option<Vec<String>> {
+// space back. Whether tmutil did it.
+fn thin_snapshots(outcome: &mut Outcome) -> bool {
     out!(
         "Running: tmutil {} (can take a minute or two)",
         THIN_ARGS.join(" ")
     );
     match run("tmutil", &THIN_ARGS, THIN_LIMIT) {
-        Ok(output) => print_indented(&output),
-        Err(e) => warn(&mut outcome.warnings, &e),
+        Ok(output) => {
+            print_indented(&output);
+            true
+        }
+        Err(e) => {
+            warn(&mut outcome.warnings, &e);
+            false
+        }
     }
-    match list_snapshots() {
+}
+
+// macOS, after thinning: lists the local snapshots left, and returns them if that worked
+fn snapshots_left(outcome: &mut Outcome) -> Option<Vec<String>> {
+    match list_snapshots(&probe) {
         Ok(left) if left.is_empty() => {
             out!("Local snapshots left: none");
             Some(left)
@@ -1163,8 +1718,21 @@ fn print_thin_hint(names: &[String]) {
 // Bytes available on the start directory's volume: df's Available column (KiB). df runs in the
 // start directory, which is this process's current directory.
 fn free_space() -> Result<u64, String> {
-    let output = run("df", &["-kP", "."], PROBE_LIMIT)?;
+    free_space_at(Path::new("."))
+}
+
+// Bytes available on the volume of path
+fn free_space_at(path: &Path) -> Result<u64, String> {
+    let output = run("df", &["-kP", &path.to_string_lossy()], PROBE_LIMIT)?;
     parse_df_available(&output).ok_or_else(|| format!("unexpected df output: {}", output.trim()))
+}
+
+// Whether two folders are on one volume; one that cannot be read counts as on it
+fn same_volume(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => true,
+    }
 }
 
 // The Available column of df -kP, in bytes. It is the field before Capacity ("80%"): the device
@@ -1182,8 +1750,171 @@ fn parse_df_available(output: &str) -> Option<u64> {
     None
 }
 
+impl Wait {
+    // The wait after the prunes, or why there is none: Err(Some(line)) when a local snapshot keeps
+    // the space Docker frees, Err(None) when Docker freed too little to tell from other programs'
+    // writes, or the base is missing (no Docker step, not the startup volume, or df failed).
+    // thinned: thinning ran; holding: the preview listed a local snapshot holding files.
+    fn new(
+        base: Option<u64>,
+        outcome: &Outcome,
+        thinning: bool,
+        holding: bool,
+    ) -> Result<Wait, Option<String>> {
+        let (reclaimed, unreadable) = (outcome.docker_reclaimed, outcome.docker_unreadable);
+        if reclaimed < DOCKER_NOISE && !unreadable {
+            return Err(None);
+        }
+        // Docker's space comes back only where the snapshot did not have it yet
+        if holding && !thinning {
+            return Err(Some(format!(
+                "{}; not waited for: local snapshots of / hold Docker's older data until they are thinned",
+                reclaimed_text(reclaimed, unreadable)
+            )));
+        }
+        let base = base.ok_or(None)?;
+        // Without a snapshot holding files the removed files' space was free before the base
+        let held = thinning && holding;
+        Ok(Wait {
+            base,
+            reclaimed,
+            unreadable,
+            thinning,
+            thinned: if held { outcome.startup_bytes() } else { 0 },
+            floor: if held { DOCKER_MIN } else { Duration::ZERO },
+        })
+    }
+
+    // Docker's count, if every prune printed one that could be read
+    fn docker(&self) -> Option<u64> {
+        (!self.unreadable).then_some(self.reclaimed)
+    }
+
+    // Docker's share of a rise in free space: what is left once thinning's is taken off
+    fn share(&self, free: u64) -> u64 {
+        free.saturating_sub(self.base).saturating_sub(self.thinned)
+    }
+
+    // Whether the wait ends with this sample, and how. samples holds (time since the prunes ended,
+    // free bytes), oldest first.
+    fn decide(&self, samples: &[(Duration, u64)]) -> Option<WaitEnd> {
+        let &(time, free) = samples.last()?;
+        let rise = u128::from(free.saturating_sub(self.base));
+        if let Some(docker) = self.docker() {
+            let expected = u128::from(docker) + u128::from(self.thinned);
+            if rise * 10 >= expected * 9 && time >= self.floor {
+                return Some(WaitEnd::Reached);
+            }
+        }
+        // A fall counts as flat
+        let flat = samples.len() >= DOCKER_SETTLE && recent_rise(samples) <= DOCKER_NOISE;
+        let share = u128::from(self.share(free));
+        let half = match self.docker() {
+            Some(docker) => share * 2 >= u128::from(docker),
+            None => share > u128::from(DOCKER_NOISE),
+        };
+        if flat && (time >= DOCKER_QUIET || (time >= DOCKER_MIN && half)) {
+            return Some(WaitEnd::Settled);
+        }
+        (time >= DOCKER_WAIT).then_some(WaitEnd::Limit)
+    }
+
+    // Whether to say that Docker's space may still come: its share is under half of its count and
+    // well short of it, or the limit stopped the wait while free space was still rising
+    fn hint(&self, samples: &[(Duration, u64)], end: WaitEnd) -> bool {
+        let Some(&(_, free)) = samples.last() else {
+            return false;
+        };
+        let share = self.share(free);
+        let short = self.docker().is_some_and(|docker| {
+            u128::from(share) * 2 < u128::from(docker) && docker - share > DOCKER_NOISE
+        });
+        short || (end == WaitEnd::Limit && recent_rise(samples) > DOCKER_NOISE)
+    }
+
+    // What Docker reclaimed and what free space did by the last sample
+    fn rise_line(&self, (time, free): (Duration, u64)) -> String {
+        let change = if free >= self.base {
+            format!("rose {}", format_size(free - self.base))
+        } else {
+            format!("fell {}", format_size(self.base - free))
+        };
+        let thinning = if self.thinning { "with thinning, " } else { "" };
+        format!(
+            "{}; {thinning}free space {change}, measured {} s after the prunes",
+            reclaimed_text(self.reclaimed, self.unreadable),
+            time.as_secs()
+        )
+    }
+}
+
+// How much free space rose over the last DOCKER_SETTLE samples (fewer if there are not as many)
+fn recent_rise(samples: &[(Duration, u64)]) -> u64 {
+    let recent = &samples[samples.len().saturating_sub(DOCKER_SETTLE)..];
+    match (recent.first(), recent.last()) {
+        (Some(&(_, first)), Some(&(_, last))) => last.saturating_sub(first),
+        _ => 0,
+    }
+}
+
+// What Docker's prunes reclaimed by their own count
+fn reclaimed_text(reclaimed: u64, unreadable: bool) -> String {
+    let size = format_size(reclaimed);
+    match (unreadable, reclaimed) {
+        (false, _) => format!("Docker's prunes reclaimed {size} by Docker's count"),
+        (true, 0) => "Docker's prunes reclaimed an amount mclean could not read".to_string(),
+        (true, _) => format!(
+            "Docker's prunes reclaimed {size} by Docker's count, plus an amount mclean could not read"
+        ),
+    }
+}
+
+// Samples free space until the wait ends. measure gives the time since the prunes ended and the
+// free bytes; pause(due) sleeps until that time since the prunes. Samples are due DOCKER_POLL
+// apart from the first, so the time df takes does not stretch the wait. A df error ends it.
+fn wait_for_docker(
+    wait: &Wait,
+    mut measure: impl FnMut() -> Result<(Duration, u64), String>,
+    mut pause: impl FnMut(Duration),
+) -> Result<(WaitEnd, Vec<(Duration, u64)>), String> {
+    let mut samples: Vec<(Duration, u64)> = Vec::new();
+    loop {
+        samples.push(measure()?);
+        if let Some(end) = wait.decide(&samples) {
+            return Ok((end, samples));
+        }
+        let first = samples[0].0;
+        let count = u32::try_from(samples.len()).unwrap_or(u32::MAX);
+        pause(first.saturating_add(DOCKER_POLL.saturating_mul(count)));
+    }
+}
+
+// Waits for Docker's space with df, counting from pruned, and reports what arrived
+fn wait_and_report(wait: &Wait, pruned: Instant) {
+    let passed = pruned.elapsed();
+    if passed < DOCKER_WAIT {
+        let left = DOCKER_WAIT - passed;
+        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        out!("Waiting up to {seconds} s for Docker to return the space to macOS...");
+    }
+    let measure = || free_space().map(|free| (pruned.elapsed(), free));
+    let pause =
+        |due: Duration| thread::sleep((pruned + due).saturating_duration_since(Instant::now()));
+    match wait_for_docker(wait, measure, pause) {
+        Ok((end, samples)) => {
+            if let Some(&last) = samples.last() {
+                out!("{}", wait.rise_line(last));
+            }
+            if wait.hint(&samples, end) {
+                out!("{DOCKER_HINT}");
+            }
+        }
+        Err(e) => err!("Warning: cannot measure free space while waiting for Docker: {e}"),
+    }
+}
+
 // What the removals did, printed as soon as they end
-fn print_removals(outcome: &Outcome, plan: &Plan) {
+fn print_removals(outcome: &Outcome, plan: &Plan, caches: &caches::CachePlan) {
     out!("");
     out!("=== Cleanup Statistics ===");
     // With --fast, "0 (0 B)" would read as none found
@@ -1194,6 +1925,13 @@ fn print_removals(outcome: &Outcome, plan: &Plan) {
     out!("Rust target directories removed: {}", outcome.target_dirs);
     out!("Next.js .next directories removed: {}", outcome.next_dirs);
     out!("Old files in log folders removed: {}", outcome.old_logs);
+    // Only when the caches were looked at: "0 (0 B)" would read as none found
+    if caches.home.is_some() && !caches.caches.is_empty() {
+        out!("Home caches cleaned: {}", outcome.caches);
+    }
+    if outcome.in_use > 0 {
+        out!("Left alone because a program used them: {}", outcome.in_use);
+    }
     out!(
         "Total removed (files): {}",
         format_size(outcome.removed_bytes())
@@ -1223,18 +1961,27 @@ fn print_status(outcome: &Outcome) {
     }
 }
 
-fn print_free_space(before: Result<u64, String>, after: Result<u64, String>) {
+fn print_free_space(label: &str, before: Result<u64, String>, after: Result<u64, String>) {
     match (before, after) {
         (Ok(before), Ok(after)) => {
             let change = if after >= before { "gained" } else { "lost" };
             out!(
-                "Free space: {} before, {} after ({change} {})",
+                "{label}: {} before, {} after ({change} {})",
                 format_size(before),
                 format_size(after),
                 format_size(after.abs_diff(before))
             );
         }
         (Err(e), _) | (_, Err(e)) => err!("Warning: cannot measure free space: {e}"),
+    }
+}
+
+// path with the home folder as ~
+fn tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
     }
 }
 
@@ -1264,6 +2011,45 @@ fn print_indented(text: &str) {
 // Text as the terminal should get it: control characters and the direction marks that can reorder
 // a line are escaped, so a directory name cannot clear the screen or draw a fake plan. A tab cannot
 // draw anything, and docker and tmutil output may hold one.
+thread_local! {
+    // The lines held() holds back, and whether each goes to stderr
+    static HELD: RefCell<Option<Vec<(bool, String)>>> = const { RefCell::new(None) };
+}
+
+// Writes a line for out! and err!, or keeps it for held()
+fn emit(to_stderr: bool, text: fmt::Arguments<'_>) {
+    let line = printable(text);
+    let line = HELD.with_borrow_mut(|held| match held {
+        Some(lines) => {
+            lines.push((to_stderr, line));
+            None
+        }
+        None => Some(line),
+    });
+    if let Some(line) = line {
+        write_line(to_stderr, &line);
+    }
+}
+
+fn write_line(to_stderr: bool, line: &str) {
+    if to_stderr {
+        let _ = writeln!(io::stderr(), "{line}");
+    } else {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+}
+
+// Runs f with what it prints held back, then prints that: a stream nobody reads must not make f
+// wait between steps that have to follow each other closely
+fn held<T>(f: impl FnOnce() -> T) -> T {
+    HELD.set(Some(Vec::new()));
+    let result = f();
+    for (to_stderr, line) in HELD.take().unwrap_or_default() {
+        write_line(to_stderr, &line);
+    }
+    result
+}
+
 fn printable(text: fmt::Arguments<'_>) -> String {
     let mut shown = String::new();
     for c in text.to_string().chars() {
@@ -1298,8 +2084,28 @@ fn warn_other_volume(path: &Path, warnings: &mut u32) {
 // says why it failed. A command still running at the limit is stopped: a hung docker must not
 // block the cleanup.
 fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    run_command(Command::new(program), program, args, limit)
+}
+
+// run, for a Command that names program and may say more, such as where it runs
+fn run_command(
+    started: Command,
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Result<String, String> {
+    run_output(started, program, args, limit).map(|(stdout, _)| stdout)
+}
+
+// run_command, with what the command printed on stderr as well
+fn run_output(
+    mut started: Command,
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Result<(String, String), String> {
     let command = format!("{program} {}", args.join(" "));
-    let spawned = Command::new(program)
+    let spawned = started
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1333,7 +2139,10 @@ fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> 
     };
     let (stdout, stderr) = (collect(stdout), collect(stderr));
     if status.success() {
-        Ok(String::from_utf8_lossy(&stdout).into_owned())
+        Ok((
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ))
     } else {
         let stderr = String::from_utf8_lossy(&stderr);
         Err(format!("{command} failed ({status}): {}", stderr.trim()))
@@ -1380,23 +2189,38 @@ fn wait_within(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStat
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    const DAY: Duration = Duration::from_hours(24);
+    pub(crate) const DAY: Duration = Duration::from_hours(24);
     const SECOND: Duration = Duration::from_secs(1);
 
     // A fixed cut-off in whole seconds (14 Nov 2023), so mtimes compare exactly on any filesystem
-    fn cutoff() -> SystemTime {
+    pub(crate) fn cutoff() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_700_000_000)
     }
 
     // A fresh directory under the system temp dir, unique to this process and test
-    fn scratch(test: &str) -> PathBuf {
+    pub(crate) fn scratch(test: &str) -> PathBuf {
         let name = format!("mclean-test-{}-{test}", std::process::id());
         let dir = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&dir);
+        // A failed test with this pid may have left a tree that resists removal
+        if fs::remove_dir_all(&dir).is_err() && fs::symlink_metadata(&dir).is_ok() {
+            #[cfg(target_os = "macos")]
+            let _ = Command::new("/usr/bin/chflags")
+                .args(["-R", "nouchg"])
+                .arg(&dir)
+                .status();
+            caches::make_writable(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert!(
+            fs::symlink_metadata(&dir).is_err(),
+            "{} stays",
+            dir.display()
+        );
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1408,24 +2232,24 @@ mod tests {
     }
 
     // Writes len bytes to path, creating its parents, last modified at mtime
-    fn put(path: &Path, len: usize, mtime: SystemTime) {
+    pub(crate) fn put(path: &Path, len: usize, mtime: SystemTime) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "x".repeat(len)).unwrap();
         touch(path, mtime);
     }
 
     // A symlink at `at` that points to `target`
-    fn link(target: &Path, at: &Path) {
+    pub(crate) fn link(target: &Path, at: &Path) {
         symlink(target, at).unwrap();
     }
 
-    fn chmod(path: &Path, mode: u32) {
+    pub(crate) fn chmod(path: &Path, mode: u32) {
         let permissions = fs::Permissions::from_mode(mode);
         fs::set_permissions(path, permissions).unwrap();
     }
 
     // Every path below root, sorted, to compare a tree before and after
-    fn listing(root: &Path) -> Vec<PathBuf> {
+    pub(crate) fn listing(root: &Path) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
@@ -1442,17 +2266,17 @@ mod tests {
     }
 
     fn scan(root: &Path) -> Plan {
-        plan_cleanup(root, cutoff(), Modules::Remove)
+        plan_cleanup(root, cutoff(), Modules::Remove, Avoid::default())
     }
 
     // The scan of a --fast run
     fn scan_fast(root: &Path) -> Plan {
-        plan_cleanup(root, cutoff(), Modules::Keep)
+        plan_cleanup(root, cutoff(), Modules::Keep, Avoid::default())
     }
 
     // Allocated bytes of path and everything below it, counted the way du does (these trees have
     // no hard links unless a test makes them)
-    fn du(path: &Path) -> u64 {
+    pub(crate) fn du(path: &Path) -> u64 {
         let meta = fs::symlink_metadata(path).unwrap();
         let mut bytes = meta.blocks() * 512;
         if meta.is_dir() {
@@ -1514,6 +2338,29 @@ mod tests {
         assert_eq!(parse(&repeated), Ok(Mode::Clean(Confirm::DryRun, fast)));
         assert_eq!(parse(&["--fast", "--help"]), Ok(Mode::Help));
         assert_eq!(parse(&["-V", "--fast"]), Ok(Mode::Version));
+        // info only reports: --all goes with it, a cleanup's flags do not; --help and --version win
+        let info = |scope| -> Result<Mode, String> { Ok(Mode::Info(scope)) };
+        assert_eq!(parse(&["info"]), info(Scope::Default));
+        assert_eq!(parse(&["info", "info"]), info(Scope::Default));
+        assert_eq!(parse(&["--all", "info"]), info(Scope::All));
+        assert_eq!(parse(&["info", "--all", "--all"]), info(Scope::All));
+        assert_eq!(parse(&["-h", "--all"]), Ok(Mode::Help));
+        assert_eq!(parse(&["--help", "info", "-n"]), Ok(Mode::Help));
+        assert_eq!(parse(&["-h", "info"]), Ok(Mode::Help));
+        assert_eq!(parse(&["info", "-V"]), Ok(Mode::Version));
+        assert_eq!(parse(&["info", "-n", "-V"]), Ok(Mode::Version));
+        let misused: [&[&str]; 7] = [
+            &["--all"],
+            &["--all", "--all"],
+            &["info", "-n"],
+            &["info", "--dry-run"],
+            &["-y", "info"],
+            &["info", "--yes"],
+            &["info", "--fast"],
+        ];
+        for args in misused {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
         let refused = [
             "--dryrun",
             "--dry-run=1",
@@ -1534,6 +2381,10 @@ mod tests {
             "-fast",
             "fast",
             "-nf",
+            "INFO",
+            "Info",
+            "info=1",
+            "--info",
         ];
         for bad in refused {
             let calls: [&[&str]; 4] = [
@@ -1767,7 +2618,8 @@ mod tests {
             .flatten()
             .any(|entry| entry.file_name() == "node_modules" && entry.file_type().is_ok());
 
-        scan_directory(&web, cutoff(), &mut fast);
+        let meta = fs::symlink_metadata(&web).unwrap();
+        scan_directory(&web, &meta, cutoff(), &mut fast);
 
         chmod(&web, 0o755);
         assert_eq!((fast.kept_modules, fast.warnings), (u32::from(typed), 0));
@@ -2039,7 +2891,7 @@ mod tests {
             dev: dev + 1,
             ..Plan::default()
         };
-        scan_directory(&root, cutoff(), &mut plan);
+        scan_directory(&root, &fs::metadata(&root).unwrap(), cutoff(), &mut plan);
         assert!(plan.dirs.is_empty() && plan.logs.is_empty());
         assert!(plan.warnings > 0);
         // The fast walk never opens a node_modules it meets: one on another device is kept too
@@ -2049,7 +2901,8 @@ mod tests {
             modules: Modules::Keep,
             ..Plan::default()
         };
-        scan_directory(&root.join("web"), cutoff(), &mut fast);
+        let web = root.join("web");
+        scan_directory(&web, &fs::metadata(&web).unwrap(), cutoff(), &mut fast);
         assert!(fast.dirs.is_empty());
         assert_eq!((fast.kept_modules, fast.warnings), (1, 0));
         // A subdirectory of a log folder on another device
@@ -2378,10 +3231,335 @@ ID\t\t\t\t\t\tRECLAIMABLE\tSIZE\tLAST ACCESSED
 k2x9q\ttrue\t2.1kB\t2 days ago
 Total:\t2.1kB
 ";
+        // Newer buildx ends a builder prune as the system prune does
+        let newer = "\
+ID\t\t\t\t\t\tRECLAIMABLE\tSIZE\tLAST ACCESSED
+k2x9q\ttrue\t2.1kB\t2 days ago
+Total reclaimed space:\t2.1kB
+";
         assert_eq!(docker_total(system), Some("1.2GB"));
         assert_eq!(docker_total(builder), Some("2.1kB"));
+        assert_eq!(docker_total(newer), Some("2.1kB"));
         assert_eq!(docker_total("Total:\t0B\n"), Some("0B"));
         assert_eq!(docker_total("nothing to prune\n"), None);
+    }
+
+    #[test]
+    fn docker_sizes_are_decimal() {
+        let read = [
+            ("1.2GB", 1_200_000_000),
+            ("2.1kB", 2_100),
+            ("2.1KB", 2_100),
+            ("1000MB", 1_000_000_000),
+            ("0B", 0),
+            ("512B", 512),
+            ("9.876GB", 9_876_000_000),
+            ("1.2 GB", 1_200_000_000),
+            (" 3TB\n", 3_000_000_000_000),
+            ("18EB", 18_000_000_000_000_000_000),
+            // Binary units, in case a Docker prints them
+            ("1.5GiB", 1_610_612_736),
+            ("4KiB", 4_096),
+        ];
+        for (size, bytes) in read {
+            assert_eq!(docker_bytes(size), Some(bytes), "{size:?}");
+        }
+        let refused = [
+            "unknown", "GB", "-1MB", "NaN", "inf", "20EB", "", "1.2", "1.2gb", "1.2.3GB", ".GB",
+            "1e3MB", "1.2ZB",
+        ];
+        for size in refused {
+            assert_eq!(docker_bytes(size), None, "{size:?}");
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    // Free space before the prunes in the wait's tests
+    const BASE: u64 = 20 * GIB;
+
+    // A wait for what Docker counted, with no thinning
+    fn docker_wait(reclaimed: u64) -> Wait {
+        Wait {
+            base: BASE,
+            reclaimed,
+            unreadable: false,
+            thinning: false,
+            thinned: 0,
+            floor: Duration::ZERO,
+        }
+    }
+
+    // A wait after thinning that a local snapshot held thinned bytes for
+    fn thinned_wait(reclaimed: u64, thinned: u64) -> Wait {
+        Wait {
+            thinning: true,
+            thinned,
+            floor: DOCKER_MIN,
+            ..docker_wait(reclaimed)
+        }
+    }
+
+    // Samples 1 s apart from 0 s, free space each rise over the base
+    fn rising(rises: impl IntoIterator<Item = u64>) -> Vec<(Duration, u64)> {
+        let at = |(second, rise): (usize, u64)| (SECOND * second as u32, BASE + rise);
+        rises.into_iter().enumerate().map(at).collect()
+    }
+
+    // The sample a wait ends at, by its index, and how; None if it does not end
+    fn ends(wait: &Wait, samples: &[(Duration, u64)]) -> Option<(usize, WaitEnd)> {
+        (1..=samples.len()).find_map(|n| wait.decide(&samples[..n]).map(|end| (n - 1, end)))
+    }
+
+    fn outcome_with(reclaimed: u64, unreadable: bool, removed: u64) -> Outcome {
+        Outcome {
+            docker_reclaimed: reclaimed,
+            docker_unreadable: unreadable,
+            target_dirs: Tally {
+                count: 1,
+                bytes: removed,
+            },
+            ..Outcome::default()
+        }
+    }
+
+    #[test]
+    fn the_wait_needs_space_docker_can_return() {
+        let base = Some(BASE);
+        // Under 64 MiB is noise; a failed df or no Docker step leaves no base
+        let little = outcome_with(DOCKER_NOISE - 1, false, 5 * GIB);
+        assert_eq!(Wait::new(base, &little, false, false), Err(None));
+        let enough = outcome_with(DOCKER_NOISE, false, 5 * GIB);
+        assert_eq!(
+            Wait::new(base, &enough, false, false),
+            Ok(docker_wait(DOCKER_NOISE))
+        );
+        assert_eq!(Wait::new(None, &enough, false, false), Err(None));
+        // A snapshot holding files keeps Docker's space unless it was thinned, base or not
+        let pruned = outcome_with(120_000_000, false, 5 * GIB);
+        let pinned = Err(Some(
+            "Docker's prunes reclaimed 114.44 MiB by Docker's count; not waited for: local snapshots of / hold Docker's older data until they are thinned"
+                .to_string(),
+        ));
+        assert_eq!(Wait::new(base, &pruned, false, true), pinned);
+        assert_eq!(Wait::new(None, &pruned, false, true), pinned);
+        // Thinned bytes count only when a snapshot held files: dataless ones hold none
+        assert_eq!(
+            Wait::new(base, &pruned, true, true),
+            Ok(thinned_wait(120_000_000, 5 * GIB))
+        );
+        let after_dataless = Wait {
+            thinning: true,
+            ..docker_wait(120_000_000)
+        };
+        assert_eq!(Wait::new(base, &pruned, true, false), Ok(after_dataless));
+        // An unreadable count is waited for, with nothing to expect
+        let unknown = outcome_with(0, true, 0);
+        let wait = Wait::new(base, &unknown, false, false).unwrap();
+        assert_eq!(wait.docker(), None);
+        assert_eq!(wait.decide(&rising([GIB])), None);
+    }
+
+    #[test]
+    fn the_wait_stops_when_docker_space_arrives() {
+        use WaitEnd::{Limit, Reached, Settled};
+        let minute = || 0..=70;
+        // 90% of what Docker counted, at the first sample; a byte less is not enough
+        let wait = docker_wait(GIB);
+        let ninety = (GIB * 9).div_ceil(10);
+        assert_eq!(ends(&wait, &rising([ninety])), Some((0, Reached)));
+        assert_eq!(wait.decide(&rising([ninety - 1])), None);
+        // Arriving over 7 s
+        let gradual = rising(minute().map(|second| second * GIB / 7));
+        assert_eq!(ends(&wait, &gradual), Some((7, Reached)));
+        // Half arrives at once between 11 and 12 s, then nothing: settled once flat for 4 s
+        let wait = docker_wait(2 * GIB);
+        let half = rising(minute().map(|second| if second < 12 { 0 } else { GIB }));
+        assert_eq!(ends(&wait, &half), Some((16, Settled)));
+        // Nothing arrives, or free space falls as a build writes: settled at 30 s
+        assert_eq!(
+            ends(&wait, &rising(minute().map(|_| 0))),
+            Some((30, Settled))
+        );
+        let falling: Vec<_> = rising(minute().map(|_| 0))
+            .into_iter()
+            .enumerate()
+            .map(|(second, (time, free))| (time, free - second as u64 * 100 * MIB))
+            .collect();
+        assert_eq!(ends(&wait, &falling), Some((30, Settled)));
+        // A trickle of 20 MiB a second never settles nor reaches 90%: the limit
+        let trickle = rising(minute().map(|second| second * 20 * MIB));
+        assert_eq!(ends(&wait, &trickle), Some((60, Limit)));
+        // An unreadable count: settled once more than 64 MiB arrived and 15 s passed, else at 30 s
+        let unknown = Wait {
+            unreadable: true,
+            ..docker_wait(GIB)
+        };
+        let some = rising(minute().map(|second| if second < 4 { 0 } else { 500 * MIB }));
+        assert_eq!(ends(&unknown, &some), Some((15, Settled)));
+        let noise = rising(minute().map(|_| DOCKER_NOISE));
+        assert_eq!(ends(&unknown, &noise), Some((30, Settled)));
+        // Thinning took 40 s, and only its own space came back: settled after 5 samples
+        let thinned = thinned_wait(GIB, 2 * GIB);
+        let late: Vec<_> = (40..50)
+            .map(|second| (SECOND * second, BASE + 2 * GIB))
+            .collect();
+        assert_eq!(ends(&thinned, &late), Some((4, Settled)));
+        // Thinning took 70 s: one sample, then the limit
+        let later = [(SECOND * 70, BASE)];
+        assert_eq!(ends(&thinned, &later), Some((0, Limit)));
+        // Thinning with no snapshot holding files: Docker's share alone reaches it
+        let dataless = Wait {
+            thinning: true,
+            ..docker_wait(GIB)
+        };
+        assert_eq!(ends(&dataless, &rising([0, 0, GIB])), Some((2, Reached)));
+        // Docker alone made thinning due and a snapshot held files: the snapshot's space can come
+        // at once, so 90% does not end the wait before 15 s
+        let docker_only = thinned_wait(1_200_000_000, 0);
+        let at_once = rising(minute().map(|_| 1_200_000_000));
+        assert_eq!(ends(&docker_only, &at_once), Some((15, Reached)));
+        // 3 GiB thinned at once and Docker's 2 GiB at 20 s: not settled at 15 s on thinning's
+        // space, reached at 20 s
+        let big = thinned_wait(2 * GIB, 3 * GIB);
+        let docker_later =
+            rising(minute().map(|second| if second < 20 { 3 * GIB } else { 5 * GIB }));
+        assert_eq!(ends(&big, &docker_later), Some((20, Reached)));
+        // Samples 1.05 s apart: the limit goes by the measured times
+        let drifting: Vec<_> = (0..70u64)
+            .map(|n| (Duration::from_millis(n * 1050), BASE + n * 20 * MIB))
+            .collect();
+        let wait = docker_wait(2 * GIB);
+        assert_eq!(ends(&wait, &drifting), Some((58, Limit)));
+        assert!(
+            wait.rise_line(drifting[58])
+                .ends_with("measured 60 s after the prunes")
+        );
+        // Sizes near u64::MAX do not overflow
+        let huge = Wait {
+            base: 0,
+            reclaimed: u64::MAX,
+            thinning: true,
+            thinned: u64::MAX,
+            unreadable: false,
+            floor: Duration::ZERO,
+        };
+        let full = [(Duration::ZERO, u64::MAX); 6];
+        assert_eq!(huge.decide(&full), None);
+        assert!(huge.hint(&full, Limit));
+        let low = Wait {
+            base: u64::MAX,
+            ..docker_wait(u64::MAX)
+        };
+        assert_eq!(low.decide(&[(SECOND * 60, 0)]), Some(Limit));
+        assert!(low.hint(&[(SECOND * 60, 0)], Limit));
+    }
+
+    #[test]
+    fn the_hint_needs_a_real_shortfall() {
+        use WaitEnd::{Limit, Settled};
+        // Docker's share under half of its count, and more than 64 MiB short of it
+        let wait = docker_wait(GIB);
+        assert!(wait.hint(&rising([0, 100 * MIB]), Settled));
+        // Under half, but within 64 MiB of it
+        let small = docker_wait(100 * MIB);
+        assert!(!small.hint(&rising([0, 40 * MIB]), Settled));
+        // Thinning's space is not Docker's share
+        let thinned = thinned_wait(GIB, 3 * GIB);
+        assert!(thinned.hint(&rising([3 * GIB]), Settled));
+        assert!(!thinned.hint(&rising([3 * GIB + GIB / 2]), Settled));
+        // Stopped at the limit while still rising, though over half arrived
+        let wait = docker_wait(2 * GIB);
+        let trickle = rising((0..=60).map(|second| second * 20 * MIB));
+        assert!(wait.hint(&trickle, Limit));
+        assert!(!wait.hint(&trickle, Settled));
+        // The limit at the first sample: a hint only if under half arrived
+        let after = |rise| [(SECOND * 70, BASE + rise)];
+        assert!(!wait.hint(&after(GIB), Limit));
+        assert!(wait.hint(&after(0), Limit));
+        // An unreadable count has no shortfall
+        let unknown = Wait {
+            unreadable: true,
+            ..docker_wait(GIB)
+        };
+        assert!(!unknown.hint(&rising([0]), Settled));
+    }
+
+    #[test]
+    fn the_rise_line_reads_right() {
+        let wait = docker_wait(2 * GIB);
+        let at = |seconds: f64, rise: i64| {
+            (
+                Duration::from_secs_f64(seconds),
+                BASE.checked_add_signed(rise).unwrap(),
+            )
+        };
+        let gib = |n: f64| (n * GIB as f64) as i64;
+        assert_eq!(
+            wait.rise_line(at(14.9, gib(1.5))),
+            "Docker's prunes reclaimed 2.00 GiB by Docker's count; free space rose 1.50 GiB, measured 14 s after the prunes"
+        );
+        assert_eq!(
+            wait.rise_line(at(30.0, -313 * MIB as i64)),
+            "Docker's prunes reclaimed 2.00 GiB by Docker's count; free space fell 313.00 MiB, measured 30 s after the prunes"
+        );
+        let thinned = thinned_wait(2 * GIB, 5 * GIB);
+        assert_eq!(
+            thinned.rise_line(at(15.0, gib(7.4))),
+            "Docker's prunes reclaimed 2.00 GiB by Docker's count; with thinning, free space rose 7.40 GiB, measured 15 s after the prunes"
+        );
+        let partly = Wait {
+            unreadable: true,
+            ..docker_wait(gib(1.12) as u64)
+        };
+        assert_eq!(
+            partly.rise_line(at(0.2, gib(1.0))),
+            "Docker's prunes reclaimed 1.12 GiB by Docker's count, plus an amount mclean could not read; free space rose 1.00 GiB, measured 0 s after the prunes"
+        );
+        let unknown = Wait {
+            unreadable: true,
+            ..docker_wait(0)
+        };
+        assert_eq!(
+            unknown.rise_line(at(30.0, 0)),
+            "Docker's prunes reclaimed an amount mclean could not read; free space rose 0 B, measured 30 s after the prunes"
+        );
+        let pinned = Wait::new(Some(BASE), &outcome_with(GIB, true, 0), false, true);
+        assert_eq!(
+            pinned,
+            Err(Some(
+                "Docker's prunes reclaimed 1.00 GiB by Docker's count, plus an amount mclean could not read; not waited for: local snapshots of / hold Docker's older data until they are thinned"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn wait_for_docker_polls_until_it_ends() {
+        let ms = Duration::from_millis;
+        let wait = docker_wait(GIB);
+        // df took 30 ms, and the samples come late: each pause is until first + n s
+        let canned = [
+            (ms(30), BASE),
+            (ms(1_090), BASE + GIB / 2),
+            (ms(2_050), BASE + GIB),
+            (ms(3_040), BASE + GIB),
+        ];
+        let mut answers = canned.iter().copied();
+        let mut pauses = Vec::new();
+        let ended = wait_for_docker(
+            &wait,
+            || Ok(answers.next().unwrap()),
+            |due| pauses.push(due),
+        );
+        assert_eq!(ended, Ok((WaitEnd::Reached, canned[..3].to_vec())));
+        assert_eq!(pauses, [ms(1_030), ms(2_030)]);
+        // A df error ends it with that error
+        let mut answers = [Ok((ms(30), BASE)), Err("df failed".to_string())].into_iter();
+        let mut pauses = Vec::new();
+        let ended = wait_for_docker(&wait, || answers.next().unwrap(), |due| pauses.push(due));
+        assert_eq!(ended, Err("df failed".to_string()));
+        assert_eq!(pauses, [ms(1_030)]);
     }
 
     #[test]
@@ -2604,9 +3782,24 @@ com.apple.TimeMachine.2026-10-31-150200.local
     }
 
     #[test]
+    fn the_help_fits_100_columns() {
+        for line in USAGE.lines() {
+            assert!(line.chars().count() <= 96, "too wide: {line:?}");
+        }
+    }
+
+    #[test]
     fn the_help_states_the_log_age() {
         let age = format!("older than {LOG_MAX_AGE_DAYS} days");
         assert!(USAGE.contains(&age));
+    }
+
+    #[test]
+    fn the_help_describes_info() {
+        assert!(USAGE.contains("\n       mclean info [--all]\n"));
+        assert!(USAGE.contains("It removes\nand changes nothing"));
+        assert!(USAGE.contains("\n      --all      With info: "));
+        assert!(USAGE.contains("(info: the home folder)"));
     }
 
     #[test]
@@ -2619,5 +3812,282 @@ com.apple.TimeMachine.2026-10-31-150200.local
         );
         assert!(USAGE.contains(option));
         assert!(USAGE.contains("with any .git or node_modules inside it"));
+    }
+
+    thread_local! {
+        // The user database's answer in a test, and how many times it was asked
+        static THEIRS: Cell<Option<PathBuf>> = const { Cell::new(None) };
+        static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn theirs_home(_: u32) -> Option<PathBuf> {
+        LOOKUPS.set(LOOKUPS.get() + 1);
+        let home = THEIRS.take();
+        THEIRS.set(home.clone());
+        home
+    }
+
+    #[test]
+    fn the_scan_leaves_the_home_caches_and_programs_data_alone() {
+        let root = fs::canonicalize(scratch("scan-home")).unwrap();
+        let home = root.join("me");
+        let now = SystemTime::now();
+        for dir in [
+            "proj",
+            ".config/tool",
+            "Library/x",
+            "go/pkg/mod/m@v1",
+            "proj/.mclean-removing-1-0",
+            "proj/sub/.mclean-removing-2-0",
+        ] {
+            put(&home.join(dir).join("package.json"), 10, now);
+            put(&home.join(dir).join("node_modules/x"), 10, now);
+        }
+        let avoid = || Avoid::new(Some(&home));
+        let planned = |plan: &Plan| -> Vec<PathBuf> {
+            let mut found: Vec<PathBuf> = plan.dirs.iter().map(|dir| dir.path.clone()).collect();
+            found.sort();
+            found
+        };
+        // From the home folder or above it: only the project's
+        for start in [&home, &root] {
+            let plan = plan_cleanup(start, cutoff(), Modules::Remove, avoid());
+            assert_eq!(planned(&plan), [home.join("proj/node_modules")]);
+            assert_eq!(plan.passed_homes, std::slice::from_ref(&home));
+            assert_eq!(plan.held, None);
+        }
+        // Below it, a hidden folder or ~/Library is scanned as any other; a cache still is not
+        let plan = plan_cleanup(&home.join(".config"), cutoff(), Modules::Remove, avoid());
+        assert_eq!(planned(&plan), [home.join(".config/tool/node_modules")]);
+        assert!(plan.passed_homes.is_empty());
+        let plan = plan_cleanup(&home.join("go"), cutoff(), Modules::Remove, avoid());
+        assert!(plan.dirs.is_empty());
+        // Without a home folder, only the folders set aside are left alone
+        let plan = plan_cleanup(&home, cutoff(), Modules::Remove, Avoid::default());
+        let expected = [
+            home.join(".config/tool/node_modules"),
+            home.join("Library/x/node_modules"),
+            home.join("go/pkg/mod/m@v1/node_modules"),
+            home.join("proj/node_modules"),
+        ];
+        assert_eq!(planned(&plan), expected);
+        assert!(plan.passed_homes.is_empty());
+        // A start in a home cache, or in a folder set aside, plans nothing and says why
+        let start = home.join("go/pkg/mod/m@v1");
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&start.join("node_modules"), cutoff(), modules, avoid());
+            assert!(plan.dirs.is_empty() && plan.kept_modules == 0);
+            let held = format!(
+                "{} is in the home cache {}, which the home caches below cover",
+                start.join("node_modules").display(),
+                home.join("go/pkg/mod").display()
+            );
+            assert_eq!(plan.held, Some(held));
+        }
+        let aside = home.join("proj/.mclean-removing-1-0");
+        let plan = plan_cleanup(&aside, cutoff(), Modules::Remove, Avoid::default());
+        assert!(plan.dirs.is_empty());
+        let held = format!(
+            "{} is in {}, which an mclean run set aside to delete",
+            aside.display(),
+            aside.display()
+        );
+        assert_eq!(plan.held, Some(held));
+        // The home folder is told by its device and inode, not its name
+        let other = root.join("other/me");
+        fs::create_dir_all(&other).unwrap();
+        let lstat = |path: &Path| fs::symlink_metadata(path).unwrap();
+        assert_eq!(avoid().home_at(&lstat(&home)), Some(home.as_path()));
+        assert_eq!(avoid().home_at(&lstat(&other)), None);
+        assert_eq!(Avoid::default().home_at(&lstat(&home)), None);
+
+        // Run as root, HOME is root's: the home folder of a folder's owner is left alone too, its
+        // caches as well. Their folders here are the test's: the user database's answer for the
+        // test's user is given, as the lookup would.
+        let theirs = root.join("theirs");
+        for dir in [".config/x", "Library/x", "go/pkg/mod/m@v1", "proj"] {
+            put(&theirs.join(dir).join("package.json"), 10, now);
+            put(&theirs.join(dir).join("node_modules/x"), 10, now);
+        }
+        let me = lstat(&theirs).uid();
+        THEIRS.set(Some(theirs.clone()));
+        let as_root = |home: Option<&Path>| Avoid {
+            database: theirs_home,
+            ..Avoid::new(home)
+        };
+        LOOKUPS.set(0);
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, as_root(Some(&home)));
+        // Once per owner: the test's user, and root's for the folders above
+        let owners: std::collections::HashSet<u32> =
+            root.ancestors().map(|folder| lstat(folder).uid()).collect();
+        assert_eq!(LOOKUPS.get(), owners.len() as u32);
+        let expected = [
+            home.join("proj/node_modules"),
+            theirs.join("proj/node_modules"),
+        ];
+        assert_eq!(planned(&plan), expected);
+        let mut passed = plan.passed_homes.clone();
+        passed.sort();
+        assert_eq!(passed, [home.clone(), theirs.clone()]);
+        // A cache of a home folder the caches step does not clean is told apart, with HOME unset
+        // too: the home folders above the start are looked up first
+        let start = theirs.join("go/pkg/mod/m@v1");
+        for home in [Some(home.as_path()), None] {
+            let mut avoid = as_root(home);
+            let held = avoid.holding(&start);
+            let expected = format!(
+                "{} is in the home cache {}, which only a run with HOME={} cleans",
+                start.display(),
+                theirs.join("go/pkg/mod").display(),
+                theirs.display()
+            );
+            assert_eq!(held, Some(expected));
+            assert_eq!(avoid.owners.get(&me), Some(&folder_id(&theirs)));
+        }
+        // The user database's home counts only as a folder its user owns, by its real path
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        assert_eq!(owned_home(me, Some(link)), Some(theirs.clone()));
+        assert_eq!(owned_home(me.wrapping_add(1), Some(theirs.clone())), None);
+        assert_eq!(owned_home(me, Some(root.join("nowhere"))), None);
+        assert_eq!(owned_home(me, None), None);
+        // This user's home folder in the user database is found by its owner
+        let user = database_home(me).unwrap();
+        assert!(user.is_absolute() && user.is_dir(), "{}", user.display());
+        let real = fs::canonicalize(&user).unwrap();
+        let mut avoid = Avoid::default();
+        assert_eq!(avoid.home_at(&lstat(&real)), Some(real.as_path()));
+        assert_eq!(avoid.home_at(&lstat(&theirs)), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_tree_a_failed_test_left_is_cleared() {
+        let dir = scratch("stale");
+        // What a failed test can leave: folders without write permission, and on macOS a file
+        // with the user immutable flag
+        put(&dir.join("ro/sub/f"), 10, SystemTime::now());
+        chmod(&dir.join("ro/sub"), 0o555);
+        chmod(&dir.join("ro"), 0o555);
+        #[cfg(target_os = "macos")]
+        {
+            put(&dir.join("stuck"), 10, SystemTime::now());
+            let status = Command::new("/usr/bin/chflags")
+                .arg("uchg")
+                .arg(dir.join("stuck"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let again = scratch("stale");
+        assert_eq!(again, dir);
+        assert_eq!(fs::read_dir(&again).unwrap().count(), 0);
+        fs::remove_dir_all(again).unwrap();
+    }
+
+    #[test]
+    fn only_what_the_startup_volume_frees_makes_thinning_due() {
+        let mut outcome = Outcome::default();
+        outcome.target_dirs.bytes = 3 << 30;
+        outcome.caches.bytes = 2 << 30;
+        assert_eq!(off_startup(&outcome, true, true), 0);
+        assert_eq!(off_startup(&outcome, true, false), 2 << 30);
+        assert_eq!(off_startup(&outcome, false, true), 3 << 30);
+        assert_eq!(off_startup(&outcome, false, false), 5 << 30);
+        // The caches freed on a home folder off the startup volume do not count
+        outcome.target_dirs.bytes = 0;
+        outcome.off_startup = off_startup(&outcome, true, false);
+        assert_eq!(outcome.startup_bytes(), 0);
+    }
+
+    #[test]
+    fn an_app_bundle_is_never_scanned() {
+        let root = scratch("app-bundle");
+        let now = SystemTime::now();
+        // An editor's own packages, inside its bundle
+        let bundle = root.join("Applications/Editor.app");
+        put(&bundle.join("Contents/Info.plist"), 10, now);
+        let app = bundle.join("Contents/Resources/app");
+        put(&app.join("package.json"), 10, now);
+        put(&app.join("node_modules/x"), 10, now);
+        // A project named like a domain is no bundle: without a Contents folder, with one named
+        // contents (which a case-insensitive volume's stat finds as Contents), or with one but
+        // no Info.plist
+        let site = root.join("site.app");
+        put(&site.join("package.json"), 10, now);
+        put(&site.join("node_modules/x"), 10, now);
+        let notes = root.join("notes.app");
+        put(&notes.join("package.json"), 10, now);
+        put(&notes.join("node_modules/x"), 10, now);
+        put(&notes.join("contents/first-post.md"), 10, now);
+        put(&notes.join("contents/Info.plist"), 10, now);
+        let cli = root.join("cli.app");
+        put(&cli.join("Cargo.toml"), 10, now);
+        put(&cli.join("target/x"), 10, now);
+        put(&cli.join("Contents/readme.md"), 10, now);
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, Avoid::default());
+        let mut found: Vec<&Path> = plan.dirs.iter().map(|dir| dir.path.as_path()).collect();
+        found.sort();
+        let expected = [
+            cli.join("target"),
+            notes.join("node_modules"),
+            site.join("node_modules"),
+        ];
+        assert_eq!(found, expected);
+        assert!(is_app_bundle(&bundle, OsStr::new("Editor.app")));
+        assert!(!is_app_bundle(&bundle, OsStr::new("Editor")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // From /, the Data volume's folders that / shows through firmlinks are walked once, there; the
+    // rest of it, such as a folder a symlink at / points to (synthetic.conf), is walked in it
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_firmlinked_folder_is_walked_once_from_the_root() {
+        let firm = |path: &str| {
+            let path = Path::new(path);
+            fs::symlink_metadata(path).is_ok_and(|meta| firmlinked(path, &meta))
+        };
+        assert!(firm("/System/Volumes/Data/Users"));
+        assert!(firm("/System/Volumes/Data/usr/local") || !Path::new("/usr/local").exists());
+        assert!(!firm("/System/Volumes/Data"));
+        assert!(!firm("/System/Volumes/Data/usr"));
+        assert!(!firm("/Users"));
+        if fs::symlink_metadata("/home").is_ok_and(|meta| meta.is_symlink()) {
+            assert!(!firm("/System/Volumes/Data/home"));
+        }
+    }
+
+    #[test]
+    fn a_folder_a_link_at_the_root_points_to_is_walked_in_the_data_volume() {
+        let root = fs::canonicalize(scratch("firmlink-link")).unwrap();
+        let data = root.join("System/Volumes/Data");
+        fs::create_dir_all(data.join("bar/web/proj")).unwrap();
+        fs::create_dir_all(data.join("plain")).unwrap();
+        symlink("System/Volumes/Data/bar", root.join("bar")).unwrap();
+        let shown =
+            |path: &Path| shown_at(&root, &data, path, &fs::symlink_metadata(path).unwrap());
+        // Through the link at the root, the very folder: not one the root shows
+        for path in [
+            data.join("bar"),
+            data.join("bar/web"),
+            data.join("bar/web/proj"),
+        ] {
+            assert!(!shown(&path), "{}", path.display());
+        }
+        // Nothing at the root, or the data folder itself
+        assert!(!shown(&data.join("plain")));
+        assert!(!shown(&data));
+        assert!(!shown(&root.join("bar/web")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_help_says_what_the_scan_leaves_alone() {
+        assert!(USAGE.contains("leaves the home caches to their own step"));
+        assert!(USAGE.contains("in a home folder (HOME, or the one the user\ndatabase gives"));
+        assert!(USAGE.contains("it skips Library and the hidden folders"));
+        assert!(USAGE.contains("skips .git directories, app bundles"));
+        assert!(USAGE.contains("not for a detached container"));
     }
 }
