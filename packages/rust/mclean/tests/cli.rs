@@ -201,8 +201,8 @@ impl Scratch {
         paths
     }
 
-    // A tree with something of every kind: a full run removes BUILD_DIRS and OLD_LOGS (a --fast one
-    // keeps js/node_modules), and keeps OLD_KEPT and the rest
+    // A tree with something of every kind: a full run removes BUILD_DIRS, OLD_LOGS and O1JS_KEYS (a
+    // --fast one keeps js/node_modules), and keeps OLD_KEPT, O1JS_KEPT and the rest
     fn project_tree(&self) {
         for path in [
             "js/package.json",
@@ -215,6 +215,9 @@ impl Scratch {
             "lone/target/keep",
             "svc/logs/devnet/agent/agent.2026-10-31",
         ] {
+            put(&self.tree(path));
+        }
+        for path in O1JS_KEYS.iter().chain(O1JS_KEPT) {
             put(&self.tree(path));
         }
         for path in OLD_LOGS.iter().chain(OLD_KEPT) {
@@ -231,8 +234,8 @@ impl Scratch {
         .unwrap();
     }
 
-    // Found only by walking into a node_modules with no package.json beside it, which --fast
-    // never does: a target and an old log
+    // Found only by walking into a node_modules with no package.json beside it, which no run does:
+    // a target and an old log
     fn inside_node_modules(&self) {
         put(&self.tree("lone/node_modules/native/Cargo.toml"));
         put(&self.tree("lone/node_modules/native/target/x.o"));
@@ -282,13 +285,13 @@ impl Scratch {
     }
 
     fn assert_planned_items_gone(&self) {
-        for path in BUILD_DIRS.iter().chain(OLD_LOGS) {
+        for path in BUILD_DIRS.iter().chain(OLD_LOGS).chain(O1JS_KEYS) {
             assert!(!self.tree(path).exists(), "{path} is still there");
         }
     }
 
     fn assert_the_rest_stays(&self) {
-        for path in OLD_KEPT {
+        for path in OLD_KEPT.iter().chain(O1JS_KEPT) {
             assert!(self.tree(path).exists(), "{path} was removed");
         }
         // A run empties these: the folders stay
@@ -315,6 +318,7 @@ const BUILD_DIRS: &[&str] = &["js/node_modules", "js/.next", "rs/target"];
 const HOME_GONE: &[&str] = &[
     ".npm/_cacache/index-v5/aa/bb",
     ".npm/_npx/3c4d/node_modules/tool/index.js",
+    "Library/Caches/o1js/step-pk-add-add",
     "Library/Caches/Homebrew/downloads/abc--jq-1.7.tar.gz",
     ".pulumi/plugins/resource-aws-v7.9.0/pulumi-resource-aws",
     ".pulumi/plugins/resource-aws-v7.9.0.lock",
@@ -325,6 +329,7 @@ const HOME_GONE: &[&str] = &[
 const HOME_GONE_ROOTS: &[&str] = &[
     ".npm/_cacache",
     ".npm/_npx/3c4d",
+    "Library/Caches/o1js",
     "Library/Caches/Homebrew/downloads",
     ".pulumi/plugins/resource-aws-v7.9.0",
     ".pulumi/plugins/resource-aws-v7.9.0.lock",
@@ -355,6 +360,18 @@ const OLD_LOGS: &[&str] = &[
     "svc/logs/testnet/x.2026-01-01.pre-rebuild-073743",
     "svc/logs/mainnet/holdings.txt",
     "svc/logs/mainnet/.DS_Store",
+];
+// o1js's keys in a project, and what stays: another file beside them, and keys outside a project
+const O1JS_KEYS: &[&str] = &[
+    "js/cache/step-pk-add-add",
+    "js/cache/step-pk-add-add.header",
+    "js/cache/srs-fp-65536",
+    "js/cache/srs-fp-65536.header",
+];
+const O1JS_KEPT: &[&str] = &[
+    "js/cache/README",
+    "moved/agent/srs-fp-65536",
+    "moved/agent/srs-fp-65536.header",
 ];
 const OLD_KEPT: &[&str] = &[
     "svc/logs/mainnet/.git/old.2026-01-01",
@@ -569,6 +586,12 @@ fn a_dry_run_wins_over_yes_and_only_reads() {
             "Remove 3 file(s) older than 30 days (12.00 KiB) in {}",
             scratch.tree("svc/logs/mainnet").display()
         ),
+        format!(
+            "Remove 4 o1js prover key files (16.00 KiB) in {}",
+            scratch.tree("js/cache").display()
+        ),
+        "Keep 1 node_modules with no package.json beside them (not scanned)\n".to_string(),
+        ", 4 o1js prover key files (16.00 KiB) and 5 files in log folders".to_string(),
         "Run: docker --context desktop-linux system prune -a -f".to_string(),
         "Run: docker --context desktop-linux builder prune -a -f --builder desktop-linux"
             .to_string(),
@@ -627,6 +650,7 @@ fn assert_a_confirmed_run(scratch: &Scratch, output: &Output) {
         "Rust target directories removed: 1 (",
         "Next.js .next directories removed: 1 (",
         "Old files in log folders removed: 5 (",
+        "o1js prover key files removed: 4 (16.00 KiB)\n",
         "Total removed (files): ",
         "Docker reclaimed: 120MB",
         "Docker reclaimed: 0B",
@@ -671,14 +695,16 @@ fn a_fast_dry_run_plans_all_but_node_modules() {
     scratch.project_tree();
     scratch.inside_node_modules();
     let before = scratch.listing();
-    // Without --fast the walk goes into lone/node_modules and finds its target
+    // Without --fast js/node_modules goes too, and nothing in lone/node_modules
     let output = scratch.mclean().arg("-n").output().unwrap();
     assert!(output.status.success());
-    let lone = scratch.tree("lone/node_modules/native/target");
+    let stdout = text(&output.stdout);
+    let modules = scratch.tree("js/node_modules");
     assert_has(
-        &text(&output.stdout),
-        &format!("Remove target: {}", lone.display()),
+        &stdout,
+        &format!("Remove node_modules: {}", modules.display()),
     );
+    assert_lacks(&stdout, "lone/node_modules");
 
     let output = scratch
         .mclean()
@@ -703,6 +729,7 @@ fn a_fast_dry_run_plans_all_but_node_modules() {
         format!("Remove .next: {}", scratch.tree("js/.next").display()),
         "Keep 2 node_modules (--fast: not scanned)\n".to_string(),
         "To remove: 2 directories (".to_string(),
+        ", 4 o1js prover key files (16.00 KiB) and 5 files".to_string(),
         "and 5 files in log folders (20.00 KiB), ".to_string(),
         "Dry run: nothing was removed.".to_string(),
     ] {
@@ -733,7 +760,8 @@ fn fast_removes_all_but_node_modules_and_prunes_in_order() {
         .unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    for path in ["js/.next", "rs/target"].iter().chain(OLD_LOGS) {
+    let gone = ["js/.next", "rs/target"];
+    for path in gone.iter().chain(OLD_LOGS).chain(O1JS_KEYS) {
         assert!(!scratch.tree(path).exists(), "{path} is still there");
     }
     scratch.assert_the_rest_stays();
@@ -754,6 +782,7 @@ fn fast_removes_all_but_node_modules_and_prunes_in_order() {
         "Rust target directories removed: 1 (",
         "Next.js .next directories removed: 1 (",
         "Old files in log folders removed: 5 (",
+        "o1js prover key files removed: 4 (16.00 KiB)\n",
         "Docker reclaimed: 120MB",
         "Cleanup completed successfully!",
         "Free space: 1.00 MiB before, 116.44 MiB after (gained 115.44 MiB)",
@@ -783,7 +812,7 @@ fn fast_with_only_node_modules_and_docker_down_has_nothing_to_clean() {
         let stdout = text(&output.stdout);
         for line in [
             "Keep 1 node_modules (--fast: not scanned)\n",
-            "To remove: 0 directories (0 B) and 0 files in log folders (0 B), 0 B in total\n",
+            "To remove: 0 directories (0 B), 0 o1js prover key files (0 B) and 0 files in log folders (0 B), 0 B in total\n",
             "Nothing to clean.\n",
         ] {
             assert_has(&stdout, line);
@@ -798,8 +827,8 @@ fn fast_with_only_node_modules_and_docker_down_has_nothing_to_clean() {
 }
 
 #[test]
-fn fast_from_inside_a_node_modules_scans_nothing() {
-    let scratch = Scratch::new("fast-inside");
+fn a_run_from_inside_a_node_modules_scans_nothing() {
+    let scratch = Scratch::new("inside-modules");
     put(&scratch.tree("js/package.json"));
     put(&scratch.tree("js/node_modules/pkg/package.json"));
     put(&scratch.tree("js/node_modules/pkg/.next/x"));
@@ -807,23 +836,14 @@ fn fast_from_inside_a_node_modules_scans_nothing() {
     let before = scratch.listing();
     let modules = scratch.tree("js/node_modules");
     let pkg = scratch.tree("js/node_modules/pkg");
-    // Without --fast a run from there plans pkg/.next, and keeps nothing
-    let output = scratch
-        .mclean()
-        .current_dir(&modules)
-        .arg("-n")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let stdout = text(&output.stdout);
-    let next = format!("Remove .next: {}", pkg.join(".next").display());
-    assert_has(&stdout, &next);
-    assert_lacks(&stdout, "--fast");
-    assert_lacks(&stdout, "Keep ");
-
-    // From the node_modules itself, removing, and from deeper inside
-    let runs: [(&Path, &[&str]); 2] = [(&modules, &["--fast", "-y"]), (&pkg, &["--fast", "-n"])];
-    for (start, args) in runs {
+    // From the node_modules itself, and from deeper inside
+    let runs: [(&Path, &[&str], &str); 4] = [
+        (&modules, &["--fast", "-y"], "--fast: "),
+        (&pkg, &["--fast", "-n"], "--fast: "),
+        (&modules, &["-n"], ""),
+        (&pkg, &["-y"], ""),
+    ];
+    for (start, args, fast) in runs {
         let output = scratch
             .mclean()
             .current_dir(start)
@@ -833,7 +853,7 @@ fn fast_from_inside_a_node_modules_scans_nothing() {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         let stdout = text(&output.stdout);
         let kept = format!(
-            "Keep {}: it is part of a node_modules (--fast: not scanned)\n",
+            "Keep {}: it is part of a node_modules ({fast}not scanned)\n",
             start.display()
         );
         assert_has(&stdout, &kept);
@@ -841,7 +861,7 @@ fn fast_from_inside_a_node_modules_scans_nothing() {
         assert_lacks(&stdout, "Keep 0 node_modules");
     }
     assert_eq!(scratch.listing(), before);
-    assert_eq!(scratch.calls(), [LIST, LIST, LIST]);
+    assert_eq!(scratch.calls(), [LIST, LIST, LIST, LIST]);
 }
 
 // Clones of a 4 MiB seed in dir, which must not exist yet; count gets the size of a clone
@@ -1492,8 +1512,8 @@ fn home_caches_go_in_a_confirmed_run_but_what_a_program_uses() {
         // The run: every folder set aside, uv, then the deletions
         "Removing ~/.npm/_cacache (",
         "  Removed 2 files (1.0KiB)\n",
-        "Deleting the 7 folders set aside (",
-        "Home caches cleaned: 8 (",
+        "Deleting the 8 folders set aside (",
+        "Home caches cleaned: 9 (",
         "Left alone because a program used them: 2\n",
         "Cleanup completed successfully!",
     ] {
@@ -1502,7 +1522,7 @@ fn home_caches_go_in_a_confirmed_run_but_what_a_program_uses() {
     // Before Docker's prunes, after the preview; nothing is deleted before all is set aside
     let removing = stdout.find("Removing ~/.npm/_cacache").unwrap();
     assert!(stdout.find("Home caches to remove: ").unwrap() < removing);
-    let deleting = stdout.find("Deleting the 7 folders set aside").unwrap();
+    let deleting = stdout.find("Deleting the 8 folders set aside").unwrap();
     let last_set_aside = stdout.rfind("Removing ").unwrap();
     assert!(last_set_aside < stdout.find("Running: uv").unwrap());
     assert!(stdout.find("Running: uv").unwrap() < deleting);

@@ -1268,8 +1268,13 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
     let list = |dir: &Path| (io.list)(dir).unwrap_or_default();
     // The build output each listing holds: a root can be build output itself
     let mut beside: HashMap<PathBuf, Kind> = HashMap::new();
+    // The folders among them with a package.json
+    let mut packages: HashSet<PathBuf> = HashSet::new();
     let mut note_builds = |dir: &Path, entries: &[Entry]| {
         let found = manifests(entries);
+        if found.0 {
+            packages.insert(dir.to_path_buf());
+        }
         for entry in entries {
             if let Some(kind) = build_kind(&entry.name, found) {
                 beside.insert(dir.join(&entry.name), kind);
@@ -1591,13 +1596,16 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
             cloud.push(path);
             continue;
         }
+        let in_project = path.parent().is_some_and(|up| packages.contains(up));
         // What mclean's scan leaves alone, run in the home folder: the home caches, folders set
-        // aside, ~/Library and the hidden folders in home, app bundles
+        // aside, ~/Library and the hidden folders in home, app bundles, a node_modules with no
+        // package.json beside it
         let untouched = cache_ids.contains(&id)
             || is_aside(name)
             || path.starts_with(&library)
             || (path.parent() == Some(home.as_path()) && name.as_bytes().starts_with(b"."))
-            || super::is_app_bundle(&path, name);
+            || super::is_app_bundle(&path, name)
+            || (name == "node_modules" && !in_project);
         // Build output and log folders as mclean's scan finds them, the root itself included
         let build = beside.get(&path).filter(|_| !untouched).map(|&kind| {
             builds.push((kind, disk_bytes(&meta), node));
@@ -1619,6 +1627,7 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
             git,
             logs,
             untouched,
+            in_project,
             home: Some(id) == home_id,
             marker,
         });
@@ -1657,8 +1666,11 @@ struct Item {
     git: bool,
     logs: bool,
     // In what mclean's scan leaves alone: a home cache, a folder set aside, ~/Library or a hidden
-    // folder in the home folder, an app bundle. No build output or log folder is found there.
+    // folder in the home folder, an app bundle, a node_modules with no package.json beside it. No
+    // build output, log folder or o1js cache is found there.
     untouched: bool,
+    // A package.json is beside it: mclean's scan cleans an o1js cache in it
+    in_project: bool,
     // It is the home folder: a root, or met in a folder that holds it. Its own files count before
     // the walk, as "~ (files)".
     home: bool,
@@ -1685,6 +1697,18 @@ pub(crate) enum Refusal {
 enum Target {
     Build(usize),
     Logs,
+    // The keys in the folder that holds it
+    Keys,
+}
+
+// A folder holding an o1js cache
+struct Keys {
+    // The node its bytes count in
+    node: usize,
+    // mclean's scan cleans it: a package.json is beside it
+    in_project: bool,
+    // What its keys take, a hard-linked one counted as the scan does
+    bytes: u64,
 }
 
 // A file with more than one link: its blocks count once, for the folder whose path sorts first,
@@ -1730,6 +1754,8 @@ struct Batch {
     own: u64,
     build: u64,
     old_logs: Tally,
+    // The bytes of o1js's cache in the listing, if it holds one
+    keys: Option<u64>,
     children: Vec<Child>,
     // Catalog rows that are files: path, bytes, row
     files: Vec<(PathBuf, u64, usize)>,
@@ -1775,6 +1801,7 @@ struct Walk {
     old_logs: Tally,
     // The old log files' bytes by the node they count in
     log_bytes: HashMap<usize, u64>,
+    keys: BTreeMap<PathBuf, Keys>,
     linked: HashMap<(u64, u64), Linked>,
     // Folders that could not be listed, by root and why: how many below it, 0 for the root itself
     refused: HashMap<(usize, Refusal), u32>,
@@ -1909,6 +1936,20 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
     // Where build output and log folders can start: not inside either, nor in a .git, nor in what
     // mclean's scan leaves alone
     let free = item.build.is_none() && !item.git && !item.logs && !item.untouched;
+    let keys: HashSet<&str> = if free {
+        let files = entries
+            .iter()
+            .filter(|entry| entry.meta.as_ref().is_ok_and(fs::Metadata::is_file))
+            .map(|entry| entry.name.as_os_str());
+        super::key_entries(files).into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    let is_key = |name: &OsStr| {
+        let name = name.to_str();
+        name.is_some_and(|name| keys.contains(name.strip_suffix(KEY_HEADER).unwrap_or(name)))
+    };
+    batch.keys = (!keys.is_empty()).then_some(0);
     for entry in &entries {
         let Ok(meta) = &entry.meta else {
             continue;
@@ -1945,7 +1986,8 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
                 || rules.caches.contains(&id)
                 || is_aside(name)
                 || (item.home && (name == "Library" || name.as_bytes().starts_with(b".")))
-                || super::is_app_bundle(&path, name);
+                || super::is_app_bundle(&path, name)
+                || (name == "node_modules" && !found.0);
             let build = build_kind(name, found).filter(|_| free && !untouched);
             let network = matches!(name.to_str(), Some("devnet" | "testnet" | "mainnet"));
             let comps = item.comps + 1;
@@ -1968,6 +2010,7 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
                     git: item.git || name == ".git",
                     logs: item.logs || (free && !untouched && in_logs && network),
                     untouched,
+                    in_project: found.0,
                     home: rules.home == Some(id),
                     marker: hit.and_then(|row| rules.catalog.marker(row)),
                 },
@@ -1987,9 +2030,11 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
         if old {
             batch.old_logs.count += 1;
         }
+        let key = file && is_key(name);
         if file && meta.nlink() > 1 {
             let target = match item.build {
                 Some(build) => Some(Target::Build(build)),
+                None if key && item.in_project => Some(Target::Keys),
                 None => old.then_some(Target::Logs),
             };
             batch.linked.push(Sighting {
@@ -2005,6 +2050,9 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
         }
         if old {
             batch.old_logs.bytes += bytes;
+        }
+        if key {
+            *batch.keys.get_or_insert(0) += bytes;
         }
         let row = file
             .then(|| rules.catalog.find(&item.path, name, item.comps + 1, true))
@@ -2043,6 +2091,15 @@ impl Walk {
         self.old_logs.bytes += batch.old_logs.bytes;
         if batch.old_logs.bytes > 0 {
             *self.log_bytes.entry(node).or_default() += batch.old_logs.bytes;
+        }
+        if let Some(bytes) = batch.keys {
+            let in_project = item.in_project;
+            let keys = Keys {
+                node,
+                in_project,
+                bytes,
+            };
+            self.keys.insert(item.path.clone(), keys);
         }
         if batch.marked {
             self.nodes[node].confirmed = true;
@@ -2159,6 +2216,11 @@ impl Walk {
                     Some(Target::Logs) => {
                         self.old_logs.bytes += linked.bytes;
                         *self.log_bytes.entry(linked.node).or_default() += linked.bytes;
+                    }
+                    Some(Target::Keys) => {
+                        if let Some(keys) = self.keys.get_mut(&*linked.folder) {
+                            keys.bytes += linked.bytes;
+                        }
                     }
                     None => {}
                 }
@@ -2395,6 +2457,9 @@ pub(crate) struct Report {
     rows: Vec<Row>,
     builds: [Tally; 3],
     old_logs: Tally,
+    // The o1js caches mclean's scan cleans, and those kept outside a project, with their bytes
+    keys: Tally,
+    kept_keys: Vec<(PathBuf, u64)>,
     pub(crate) hits: Vec<Hit>,
     pub(crate) older: Vec<Older>,
     pub(crate) unopened: Vec<Unopened>,
@@ -2458,6 +2523,16 @@ pub(crate) fn report(places: &Places, scope: Scope, io: &Io<'_>) -> Report {
         tally.count += 1;
         tally.bytes += bytes;
     }
+    let mut keys = Tally::default();
+    let mut kept_keys = Vec::new();
+    for (path, folder) in &walk.keys {
+        if folder.in_project {
+            keys.count += 1;
+            keys.bytes += folder.bytes;
+        } else {
+            kept_keys.push((path.clone(), folder.bytes));
+        }
+    }
     let mut unopened = start.unopened;
     unopened.extend(walk.skipped.iter().map(|(path, holds_cwd)| {
         let photos = is_photos_library(path.file_name().unwrap_or_default());
@@ -2490,6 +2565,8 @@ pub(crate) fn report(places: &Places, scope: Scope, io: &Io<'_>) -> Report {
         rows: rules.catalog.rows,
         builds,
         old_logs: walk.old_logs,
+        keys,
+        kept_keys,
         hits,
         older,
         unopened,
@@ -2499,8 +2576,8 @@ pub(crate) fn report(places: &Places, scope: Scope, io: &Io<'_>) -> Report {
 }
 
 // The catalog rows the walk met, each byte counted once: a hit gives up what hits inside it hold,
-// and the older versions listed. What mclean removes, build output and old log files, comes off
-// the hit or older version holding it.
+// and the older versions listed. What mclean removes, build output, old log files and o1js's keys,
+// comes off the hit or older version holding it, and so do the keys listed on their own.
 fn hits(walk: &Walk, catalog: &Catalog, older: &mut [Older]) -> Vec<Hit> {
     let nodes = &walk.nodes;
     let shown = |index: usize| -> Option<usize> {
@@ -2546,7 +2623,8 @@ fn hits(walk: &Walk, catalog: &Catalog, older: &mut [Older]) -> Vec<Hit> {
         .filter(|(index, _)| !walk.dropped.contains(index))
         .map(|(_, &(_, bytes, node))| (node, bytes));
     let logs = walk.log_bytes.iter().map(|(&node, &bytes)| (node, bytes));
-    for (node, bytes) in builds.chain(logs) {
+    let keys = walk.keys.values().map(|keys| (keys.node, keys.bytes));
+    for (node, bytes) in builds.chain(logs).chain(keys) {
         let mut up = Some(node);
         while let Some(index) = up {
             if let Some(&at) = listed.get(&index) {
@@ -2850,6 +2928,11 @@ fn render(
         "  files older than {LOG_MAX_AGE_DAYS} days in logs/devnet, logs/testnet and logs/mainnet: {} ({})",
         report.old_logs.count,
         format_size(report.old_logs.bytes)
+    ));
+    lines.push(format!(
+        "  o1js prover keys in projects: {} folders ({})",
+        report.keys.count,
+        format_size(report.keys.bytes)
     ));
     let shown = freeable(report, home);
     let caches: Vec<&Shown> = shown
@@ -3300,6 +3383,20 @@ fn freeable(report: &Report, home: &Path) -> Vec<Shown> {
             paths: hits.iter().map(|hit| hit.path.clone()).collect(),
         });
     }
+    for (path, bytes) in &report.kept_keys {
+        if *bytes < SHOWN_MIN {
+            continue;
+        }
+        shown.push(Shown {
+            group: Group::Decision,
+            bytes: *bytes,
+            text: format!("{}: o1js prover keys kept outside a project", tilde(path, home)),
+            how: "delete them when no longer needed; o1js computes keys again when it compiles, which can take minutes".to_string(),
+            parts: Vec::new(),
+            more: (0, 0),
+            paths: vec![path.clone()],
+        });
+    }
     let probes = &report.probes;
     for older in &report.older {
         if older.bytes < SHOWN_MIN {
@@ -3392,7 +3489,7 @@ fn freeable(report: &Report, home: &Path) -> Vec<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{DAY, chmod, cutoff, du, link, listing, put, scratch};
+    use crate::tests::{DAY, KEY_NAMES, chmod, cutoff, du, link, listing, put, put_key, scratch};
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
@@ -4335,6 +4432,10 @@ Build Cache     0         0         0B        0B
             ("outside/y", new),
             ("lib/node_modules/f", new),
             ("lib/target/f", new),
+            // Tools installed in a node_modules with no package.json beside it
+            ("lib/node_modules/npm/package.json", new),
+            ("lib/node_modules/npm/node_modules/f", new),
+            ("lib/node_modules/npm/logs/devnet/old.log", old),
             ("web/package.json", new),
             ("web/node_modules/a/package.json", new),
             ("web/node_modules/a/node_modules/f", new),
@@ -4358,6 +4459,14 @@ Build Cache     0         0         0B        0B
         for (file, mtime) in files {
             put(&work.join(file), 9_000, mtime);
         }
+        // Such a node_modules in the home folder itself
+        fill(
+            &home,
+            &[
+                "node_modules/npm/package.json",
+                "node_modules/npm/node_modules/f",
+            ],
+        );
         // A pair inside one target counts once; a link from outside makes a file count in none
         let debug = work.join("rs/target/debug");
         fs::hard_link(debug.join("deps/x"), debug.join("x")).unwrap();
@@ -4391,6 +4500,82 @@ Build Cache     0         0         0B        0B
             line.starts_with("  build output: 3 node_modules ("),
             "{line}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn o1js_keys_are_tallied_like_mclean_scans() {
+        let (root, home) = tree("info-o1js");
+        let key = |dir: &str, name: &str| put_key(&home.join(dir), name, 9_000);
+        // Cleaned: in a project, and next to a package.json in the home folder itself
+        fill(
+            &home,
+            &["package.json", "w/app/package.json", "w/web/package.json"],
+        );
+        for name in KEY_NAMES {
+            key("w/app/cache", name);
+        }
+        key("w/web/keys", "srs-fp-65536");
+        key("cache", "step-pk-a");
+        fill(&home, &["w/app/cache/README", "w/app/cache/wrap-pk-alone"]);
+        // A key linked in both projects counts once, one linked elsewhere not at all
+        let app = home.join("w/app/cache");
+        let web = home.join("w/web/keys");
+        fs::remove_file(web.join("srs-fp-65536")).unwrap();
+        fs::hard_link(app.join("srs-fp-65536"), web.join("srs-fp-65536")).unwrap();
+        fs::hard_link(app.join("srs-fq-32768"), home.join("w/copy")).unwrap();
+        // Kept by hand: no package.json beside them. The screenshot folder has a row of its own.
+        key("moved/agent", "srs-fp-65536");
+        key("Shots/agent", "srs-fp-65536");
+        fill(&home, &["Shots/a.png"]);
+        // Neither: in build output, a .git, an installed tool, a hidden folder of the home folder
+        // and the home folder itself; and o1js's own cache, a home cache
+        for dir in [
+            "w/app/node_modules/m/cache",
+            "w/app/.git/cache",
+            "lib/node_modules/npm/cache",
+            ".tool/cache",
+            "",
+            "Library/Caches/o1js",
+        ] {
+            key(dir, "srs-fp-65536");
+        }
+        fill(
+            &home,
+            &[
+                "w/app/node_modules/m/package.json",
+                "lib/node_modules/npm/package.json",
+                ".tool/package.json",
+            ],
+        );
+
+        let shots = home.join("Shots");
+        let run = measure(&places(&home), Scope::Default, Some(shots.clone()));
+
+        let plan = plan_cleanup(&home, cutoff(), Modules::Remove, Avoid::new(Some(&home)));
+        let planned: Vec<&Path> = plan.keys.iter().map(|keys| keys.path.as_path()).collect();
+        assert_eq!(planned, [home.join("cache"), app, web]);
+        let keys = &run.report.keys;
+        assert_eq!((keys.count, keys.bytes), (3, plan.key_bytes()));
+        let entry = |dir: &str| du(&home.join(dir)) - own(&home.join(dir));
+        let kept = [
+            (shots.join("agent"), entry("Shots/agent")),
+            (home.join("moved/agent"), entry("moved/agent")),
+        ];
+        assert_eq!(run.report.kept_keys, kept);
+        // Listed on their own, so not in the row that holds them too
+        let of = |path: &Path| {
+            let hit = run.report.hits.iter().find(|hit| hit.path == path);
+            hit.map(|hit| hit.bytes)
+        };
+        assert_eq!(of(&shots), Some(du(&shots) - entry("Shots/agent")));
+        let cache = home.join("Library/Caches/o1js");
+        assert_eq!(of(&cache), Some(du(&cache)));
+        let line = format!(
+            "  o1js prover keys in projects: 3 folders ({})",
+            format_size(plan.key_bytes())
+        );
+        assert!(run.lines.contains(&line), "{line}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5051,6 +5236,14 @@ Build Cache     0         0         0B        0B
                 count: 2,
                 bytes: 10 * KIB,
             },
+            keys: Tally {
+                count: 4,
+                bytes: 3 * GIB,
+            },
+            kept_keys: vec![
+                (home.join("moved/nft-agent"), 6 * GIB),
+                (home.join("moved/small"), MIB),
+            ],
             hits,
             older: vec![
                 Older {
@@ -5135,6 +5328,7 @@ Build Cache     0         0         0B        0B
             "  build output: 3 node_modules (5.00 GiB), 0 .next (0 B), 1 target (2.00 GiB)".to_string(),
             "  files older than 30 days in logs/devnet, logs/testnet and logs/mainnet: 2 (10.00 KiB)"
                 .to_string(),
+            "  o1js prover keys in projects: 4 folders (3.00 GiB)".to_string(),
             // The home caches, largest first: pip's 50 MiB is too small to list
             format!(
                 "  home caches, each skipped while a program uses it: {} in all",
@@ -5177,7 +5371,7 @@ Build Cache     0         0         0B        0B
             ),
             format!(
                 "Your decision: data, VMs, versions you may still use: {} in all",
-                format_size(swap + 19 * GIB + 60 * MIB + reserve + 5_300_000_000)
+                format_size(swap + 25 * GIB + 60 * MIB + reserve + 5_300_000_000)
             ),
             format!("{}  swap: memory moved to disk", size(swap)),
             format!("{}  ~/Library/Application Support/Garmin: app data", size(12 * GIB)),
@@ -5185,6 +5379,13 @@ Build Cache     0         0         0B        0B
                 "{}  the Devicescape volume's reserve: space kept for it",
                 size(reserve)
             ),
+            format!(
+                "{}  ~/moved/nft-agent: o1js prover keys kept outside a project",
+                size(6 * GIB)
+            ),
+            "             delete them when no longer needed; o1js computes keys again when it compiles, which can"
+                .to_string(),
+            "             take minutes".to_string(),
             format!("{}  Docker volumes (mclean's prunes keep them)", size(5_300_000_000)),
             // pnpm runs from its store: a decision, not a command to run
             format!(
@@ -5246,8 +5447,15 @@ Build Cache     0         0         0B        0B
             let at = at.unwrap_or_else(|| panic!("missing or out of order: {line:?}\n{lines:#?}"));
             from += at + 1;
         }
-        // Small items are not listed: pip's 50 MiB, the 900 MiB folder and /usr/local
-        for hidden in ["pip", "Small", "/usr/local", "~ (files)", "Homebrew"] {
+        // Small items are not listed: pip's 50 MiB, the 900 MiB folder, /usr/local and 1 MiB of keys
+        for hidden in [
+            "pip",
+            "Small",
+            "/usr/local",
+            "~ (files)",
+            "Homebrew",
+            "moved/small",
+        ] {
             assert!(
                 !lines.iter().any(|line| line.contains(hidden)),
                 "{hidden} is shown"
@@ -5579,6 +5787,7 @@ Build Cache     0         0         0B        0B
             git: false,
             logs: false,
             untouched: true,
+            in_project: false,
             home: false,
             marker: None,
         };

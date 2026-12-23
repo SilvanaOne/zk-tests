@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -78,9 +78,13 @@ In this order, it:
   removes every regular file older than 30 days (last modified), whatever its name, at any
   depth, in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and
   FIFOs stay
+  removes the prover keys o1js cached in a folder next to a package.json (step-pk-*, wrap-vk-*,
+  srs-*, lagrange-basis-* and their .header files), nothing else in it; the next compile
+  computes them again, which can take minutes. mclean info lists those kept elsewhere
   removes the home caches programs download or rebuild when needed: npm's cache, the crates
-  Cargo unpacked, Go's modules and build cache, Homebrew's downloads, SP1's circuits, older
-  Pulumi plugins and more (mclean info lists them); each is skipped while a program uses it
+  Cargo unpacked, Go's modules and build cache, Homebrew's downloads, SP1's circuits, o1js's
+  prover keys, older Pulumi plugins and more (mclean info lists them); each is skipped while a
+  program uses it
   runs docker system prune -a -f, then docker builder prune -a -f on the builder of the current
   docker context, if its socket is this machine's (machine-wide; volumes are kept)
   on macOS, once the removals and Docker's prunes reach 1 GiB on the startup volume, thins local
@@ -97,12 +101,15 @@ Sizes are allocated blocks at scan time, a hard-linked file once, only when all 
 removed. An APFS clone counts in full, as in du, though it shares its blocks: pnpm's store and
 the node_modules it installs clone each other, so the space freed can be much less where such
 clones remain; the free space line shows the real gain.
-Symbolic links are never followed. The scan skips .git directories, app bundles and other
-volumes mounted below it. A build directory goes whole, with any .git or node_modules inside it.
+Symbolic links are never followed. The scan skips .git directories, app bundles, other volumes
+mounted below it, and a node_modules with no package.json beside it: it holds installed tools,
+such as npm in Homebrew's. Started inside a node_modules, it plans nothing there. A build
+directory goes whole, with any .git or node_modules inside it.
 It leaves the home caches to their own step, and in a home folder (HOME, or the one the user
 database gives the folder's owner) it skips Library and the hidden folders, where programs keep
 their data.
-Run it at or above a logs directory: from inside logs/devnet it finds none of those files.
+Run it at or above a logs directory, and above a folder of prover keys: from inside logs/devnet
+or that folder it finds none of those files.
 
 mclean info reports what fills this Mac's disk and what else could be freed by hand. It removes
 and changes nothing, and runs only read-only commands (diskutil, sysctl, hdiutil, defaults,
@@ -174,13 +181,15 @@ struct BuildDir {
     id: (u64, u64),
 }
 
-// A logs/devnet, logs/testnet or logs/mainnet folder and its files older than the cut-off
-struct LogFolder {
+// A folder that stays and the files in it that go: a logs/devnet, logs/testnet or logs/mainnet
+// folder with its files older than the cut-off, or a project's o1js cache with its keys, each data
+// file right before its header
+struct Folder {
     path: PathBuf,
-    files: Vec<LogFile>,
+    files: Vec<PlannedFile>,
 }
 
-struct LogFile {
+struct PlannedFile {
     path: PathBuf,
     size: u64,
     id: (u64, u64),
@@ -194,11 +203,12 @@ struct Plan {
     start: PathBuf,
     dev: u64,
     dirs: Vec<BuildDir>,
-    logs: Vec<LogFolder>,
+    logs: Vec<Folder>,
+    keys: Vec<Folder>,
     shared: SharedInodes,
     warnings: u32,
-    // With Modules::Keep (--fast) the walk enters no node_modules; kept_modules counts those it
-    // met, none of them sized
+    // The walk enters no node_modules. kept_modules counts those it met and keeps, none of them
+    // sized: with Modules::Keep (--fast) all, else those with no package.json beside them
     modules: Modules,
     kept_modules: u32,
     // Where the walk does not go; why it did not start, the start being in a home cache or in a
@@ -468,11 +478,13 @@ struct Shared {
     owner: Owner,
 }
 
-// The plan item a shared file's bytes count for: a build dir, or a file of a log folder
+// The plan item a shared file's bytes count for: a build dir, or a file of a log folder or of an
+// o1js cache
 #[derive(Clone, Copy)]
 enum Owner {
     Dir(usize),
     Log(usize, usize),
+    Key(usize, usize),
 }
 
 // The Docker step: the local context to prune (its builder has the same name), its socket, and
@@ -496,6 +508,8 @@ struct Outcome {
     next_dirs: Tally,
     target_dirs: Tally,
     old_logs: Tally,
+    // The files of o1js's caches in projects
+    keys: Tally,
     // Home caches cleaned and what they freed, and caches or parts of them a program used by the
     // time of the removal, left alone
     caches: Tally,
@@ -558,7 +572,7 @@ impl Kind {
     }
 }
 
-impl LogFolder {
+impl Folder {
     fn size(&self) -> u64 {
         self.files.iter().map(|file| file.size).sum()
     }
@@ -570,7 +584,20 @@ impl Plan {
     }
 
     fn log_bytes(&self) -> u64 {
-        self.logs.iter().map(LogFolder::size).sum()
+        self.logs.iter().map(Folder::size).sum()
+    }
+
+    fn key_bytes(&self) -> u64 {
+        self.keys.iter().map(Folder::size).sum()
+    }
+
+    // What the scan plans to remove, the home caches aside
+    fn bytes(&self) -> u64 {
+        self.dir_bytes() + self.log_bytes() + self.key_bytes()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.logs.is_empty() && self.keys.is_empty()
     }
 }
 
@@ -594,6 +621,7 @@ impl Outcome {
             + self.next_dirs.bytes
             + self.target_dirs.bytes
             + self.old_logs.bytes
+            + self.keys.bytes
             + self.caches.bytes
     }
 
@@ -685,18 +713,14 @@ fn main() -> ExitCode {
     // In the order they run
     print_docker_plan(&docker);
     if macos {
-        let files = if thin_here {
-            plan.dir_bytes() + plan.log_bytes()
-        } else {
-            0
-        };
+        let files = if thin_here { plan.bytes() } else { 0 };
         let home = if home_here { caches.bytes() } else { 0 };
         // The wait measures the start directory's volume
         let wait = thin_here && docker.is_ok();
         print_thin_plan(files + home, snapshots.as_ref(), docker.is_ok(), wait);
     }
 
-    if plan.dirs.is_empty() && plan.logs.is_empty() && !caches.has_work() && docker.is_err() {
+    if plan.is_empty() && !caches.has_work() && docker.is_err() {
         if plan.warnings + caches.warnings > 0 {
             out!("Nothing to clean in what could be read.");
         } else {
@@ -839,9 +863,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     Ok(mode)
 }
 
-// Walks dir and plans what to remove. It only reads: an unreadable directory is a warning and the
-// walk goes on.
-fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mut Plan) {
+// Walks dir and plans what to remove; in_project: a package.json is beside dir. It only reads: an
+// unreadable directory is a warning and the walk goes on.
+fn scan_directory(
+    dir: &Path,
+    meta: &fs::Metadata,
+    in_project: bool,
+    cutoff: SystemTime,
+    plan: &mut Plan,
+) {
     let in_logs = dir.file_name().is_some_and(|name| name == "logs");
     let at_home = plan.avoid.home_at(meta).map(Path::to_path_buf);
     let entries = read_entries(dir, &mut plan.warnings);
@@ -852,6 +882,11 @@ fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mu
             .iter()
             .any(|entry| entry.file_name() == name && entry.file_type().is_ok_and(|t| t.is_file()))
     };
+    let in_package = has_file("package.json");
+    // A key folder outside a project is a copy someone keeps: o1js writes where a program runs
+    if in_project {
+        plan_keys(dir, &entries, plan);
+    }
     for entry in &entries {
         // file_type() does not follow symlinks: a linked directory is never entered or removed
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -872,11 +907,12 @@ fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mu
             }
             continue;
         }
-        // --fast keeps every node_modules the walk meets, with or without a package.json, and never
-        // opens one, so nothing below one is found. The checks below guard what is entered or
-        // removed: a kept one on another volume, gone since the listing, or that cannot be stat'ed
-        // needs no warning.
-        if plan.modules == Modules::Keep && file_name == "node_modules" {
+        // A node_modules with no package.json beside it holds installed tools, npm itself in
+        // Homebrew's lib/node_modules: what is build output elsewhere is a part of them. --fast
+        // keeps every other one too. A kept one is never opened, so nothing below it is found. The
+        // checks below guard what is entered or removed: a kept one on another volume, gone since
+        // the listing, or that cannot be stat'ed needs no warning.
+        if file_name == "node_modules" && (plan.modules == Modules::Keep || !in_package) {
             plan.kept_modules += 1;
             continue;
         }
@@ -913,8 +949,9 @@ fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mu
         // node_modules and .next next to a package.json, target next to a Cargo.toml, and the
         // devnet, testnet and mainnet folders directly inside a logs directory
         let kind = match &*file_name.to_string_lossy() {
-            "node_modules" if has_file("package.json") => Kind::NodeModules,
-            ".next" if has_file("package.json") => Kind::Next,
+            // One with no package.json beside it is kept above
+            "node_modules" => Kind::NodeModules,
+            ".next" if in_package => Kind::Next,
             "target" if has_file("Cargo.toml") => Kind::Target,
             ".git" => continue,
             "devnet" | "testnet" | "mainnet" if in_logs => {
@@ -923,7 +960,7 @@ fn scan_directory(dir: &Path, meta: &fs::Metadata, cutoff: SystemTime, plan: &mu
             }
             _ => {
                 // Recursively process subdirectories
-                scan_directory(&path, &meta, cutoff, plan);
+                scan_directory(&path, &meta, in_package, cutoff, plan);
                 continue;
             }
         };
@@ -963,7 +1000,87 @@ fn scan_log_folder(path: PathBuf, cutoff: SystemTime, plan: &mut Plan) {
     let folder = plan.logs.len();
     find_old_logs(&path, cutoff, folder, &mut files, plan);
     if !files.is_empty() {
-        plan.logs.push(LogFolder { path, files });
+        plan.logs.push(Folder { path, files });
+    }
+}
+
+// What o1js's cache adds to an entry's name for the file that says which version of it this is
+const KEY_HEADER: &str = ".header";
+
+// The entries of o1js's cache among the names of a folder's regular files, sorted. Each is two
+// files, the data in <name> and its version in <name>.header, named for a program's prover or
+// verification key, or for the points all programs share: srs-fp-65536, lagrange-basis-fq-16384.
+// The names alone tell: mclean info opens no file.
+pub(crate) fn key_entries<'a>(files: impl Iterator<Item = &'a OsStr>) -> Vec<&'a str> {
+    let named: HashSet<&str> = files
+        .filter_map(OsStr::to_str)
+        .filter(|name| is_key_name(name.strip_suffix(KEY_HEADER).unwrap_or(name)))
+        .collect();
+    let mut entries: Vec<&str> = named
+        .iter()
+        .filter_map(|name| name.strip_suffix(KEY_HEADER))
+        .filter(|name| named.contains(name))
+        .collect();
+    entries.sort_unstable();
+    entries
+}
+
+// Whether o1js names a cache entry so. In a program's and a method's name it keeps only a-z, 0-9,
+// _ and -.
+fn is_key_name(name: &str) -> bool {
+    const PROGRAM: [&str; 4] = ["step-pk-", "step-vk-", "wrap-pk-", "wrap-vk-"];
+    const POINTS: [&str; 4] = [
+        "srs-fp-",
+        "srs-fq-",
+        "lagrange-basis-fp-",
+        "lagrange-basis-fq-",
+    ];
+    let after = |kinds: &[&str], allowed: fn(u8) -> bool| {
+        kinds
+            .iter()
+            .filter_map(|kind| name.strip_prefix(kind))
+            .any(|rest| !rest.is_empty() && rest.bytes().all(allowed))
+    };
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+    after(&PROGRAM, word) || after(&POINTS, |b| b.is_ascii_digit())
+}
+
+// Plans the files of o1js's cache directly in dir. The folder and whatever else is in it stay. A
+// program that finds none computes them again, one that runs meanwhile too.
+fn plan_keys(dir: &Path, entries: &[fs::DirEntry], plan: &mut Plan) {
+    let regular: Vec<OsString> = entries
+        .iter()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .map(fs::DirEntry::file_name)
+        .collect();
+    let folder = plan.keys.len();
+    let mut files = Vec::new();
+    for name in key_entries(regular.iter().map(OsString::as_os_str)) {
+        let data = dir.join(name);
+        let header = dir.join(format!("{name}{KEY_HEADER}"));
+        let both = [data, header].map(|path| fs::symlink_metadata(&path).map(|meta| (path, meta)));
+        // Gone or replaced since the listing: not an entry any more
+        let [Ok(data), Ok(header)] = both else {
+            continue;
+        };
+        if !data.1.is_file() || !header.1.is_file() {
+            continue;
+        }
+        for (path, meta) in [data, header] {
+            let owner = Owner::Key(folder, files.len());
+            files.push(PlannedFile {
+                path,
+                size: file_bytes(&meta, owner, &mut plan.shared),
+                id: file_id(&meta),
+                mtime: mtime(&meta),
+            });
+        }
+    }
+    if !files.is_empty() {
+        plan.keys.push(Folder {
+            path: dir.to_path_buf(),
+            files,
+        });
     }
 }
 
@@ -973,7 +1090,7 @@ fn find_old_logs(
     dir: &Path,
     cutoff: SystemTime,
     folder: usize,
-    files: &mut Vec<LogFile>,
+    files: &mut Vec<PlannedFile>,
     plan: &mut Plan,
 ) {
     for entry in read_entries(dir, &mut plan.warnings) {
@@ -1000,7 +1117,7 @@ fn find_old_logs(
             find_old_logs(&path, cutoff, folder, files, plan);
         } else if meta.is_file() && is_old(&meta, cutoff) {
             let owner = Owner::Log(folder, files.len());
-            files.push(LogFile {
+            files.push(PlannedFile {
                 path,
                 size: file_bytes(&meta, owner, &mut plan.shared),
                 id: file_id(&meta),
@@ -1126,13 +1243,14 @@ fn settle_shared(plan: &mut Plan) {
         match file.owner {
             Owner::Dir(dir) => plan.dirs[dir].size += file.bytes,
             Owner::Log(folder, log) => plan.logs[folder].files[log].size += file.bytes,
+            Owner::Key(folder, key) => plan.keys[folder].files[key].size += file.bytes,
         }
     }
 }
 
-// Scans start and sizes what it plans to remove. With Modules::Keep (--fast) the walk enters no
-// node_modules; a .next or target is still sized and removed whole, and the log folders never see
-// the flag, so their rule stays age only.
+// Scans start and sizes what it plans to remove. The walk enters no node_modules, and with
+// Modules::Keep (--fast) it plans none; a .next or target is still sized and removed whole, and
+// the log folders never see the flag, so their rule stays age only.
 fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid) -> Plan {
     let mut plan = Plan {
         start: start.to_path_buf(),
@@ -1145,8 +1263,9 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
     if plan.held.is_some() {
         return plan;
     }
-    // A start inside a node_modules is all node_modules: --fast reads nothing below it
-    if modules == Modules::Keep && in_node_modules(start) {
+    // A start inside a node_modules is all node_modules: nothing below it is build output, even
+    // next to a package's own package.json
+    if in_node_modules(start) {
         return plan;
     }
     let meta = match fs::metadata(start) {
@@ -1160,7 +1279,8 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
         }
     };
     plan.dev = meta.dev();
-    scan_directory(start, &meta, cutoff, &mut plan);
+    // As for a log folder, a key folder is found from above it, not from inside
+    scan_directory(start, &meta, false, cutoff, &mut plan);
     settle_shared(&mut plan);
     plan
 }
@@ -1255,29 +1375,47 @@ fn print_file_plan(plan: &Plan) {
             folder.path.display()
         );
     }
-    // Counted, never listed or sized: a list would push the Remove lines off screen, and a size
-    // needs the walk --fast skips
-    if plan.modules == Modules::Keep && plan.held.is_none() {
-        if in_node_modules(&plan.start) {
-            out!(
-                "Keep {}: it is part of a node_modules (--fast: not scanned)",
-                plan.start.display()
-            );
-        } else {
-            out!(
-                "Keep {} node_modules (--fast: not scanned)",
-                plan.kept_modules
-            );
-        }
+    for folder in &plan.keys {
+        out!(
+            "Remove {} o1js prover key files ({}) in {}",
+            folder.files.len(),
+            format_size(folder.size()),
+            folder.path.display()
+        );
     }
-    let (dir_bytes, log_bytes) = (plan.dir_bytes(), plan.log_bytes());
-    let log_files: usize = plan.logs.iter().map(|folder| folder.files.len()).sum();
+    // Counted, never listed or sized: a list would push the Remove lines off screen, and a size
+    // needs the walk that is skipped
+    let fast = plan.modules == Modules::Keep;
+    if plan.held.is_some() {
+        // Nothing was scanned, as said above
+    } else if in_node_modules(&plan.start) {
+        out!(
+            "Keep {}: it is part of a node_modules ({}not scanned)",
+            plan.start.display(),
+            if fast { "--fast: " } else { "" }
+        );
+    } else if fast {
+        out!(
+            "Keep {} node_modules (--fast: not scanned)",
+            plan.kept_modules
+        );
+    } else if plan.kept_modules > 0 {
+        out!(
+            "Keep {} node_modules with no package.json beside them (not scanned)",
+            plan.kept_modules
+        );
+    }
+    let count =
+        |folders: &[Folder]| -> usize { folders.iter().map(|folder| folder.files.len()).sum() };
     out!(
-        "To remove: {} directories ({}) and {log_files} files in log folders ({}), {} in total",
+        "To remove: {} directories ({}), {} o1js prover key files ({}) and {} files in log folders ({}), {} in total",
         plan.dirs.len(),
-        format_size(dir_bytes),
-        format_size(log_bytes),
-        format_size(dir_bytes + log_bytes)
+        format_size(plan.dir_bytes()),
+        count(&plan.keys),
+        format_size(plan.key_bytes()),
+        count(&plan.logs),
+        format_size(plan.log_bytes()),
+        format_size(plan.bytes())
     );
     if plan.warnings > 0 {
         out!("Scan warnings: {} (see above)", plan.warnings);
@@ -1410,7 +1548,24 @@ fn execute(plan: &Plan) -> Outcome {
             folder.path.display()
         );
         for file in &folder.files {
-            remove_log(file, &plan.start, &mut outcome);
+            remove_planned(file, &plan.start, &mut outcome, |outcome| {
+                &mut outcome.old_logs
+            });
+        }
+    }
+    for folder in &plan.keys {
+        out!(
+            "Removing {} o1js prover key files ({}) in {}",
+            folder.files.len(),
+            format_size(folder.size()),
+            folder.path.display()
+        );
+        // The header goes only once its data file is gone: without its header a data file is no
+        // entry, and no later run would find it
+        for entry in folder.files.chunks(2) {
+            let _ = entry.iter().all(|file| {
+                remove_planned(file, &plan.start, &mut outcome, |outcome| &mut outcome.keys)
+            });
         }
     }
     outcome
@@ -1490,22 +1645,31 @@ fn tree_bytes(path: &Path, meta: &fs::Metadata, warnings: &mut u32) -> Option<u6
     Some(disk_bytes(meta) + contents + linked)
 }
 
-fn remove_log(file: &LogFile, start: &Path, outcome: &mut Outcome) {
+// Removes one file of a folder that stays and counts it in tally. Whether it went.
+fn remove_planned(
+    file: &PlannedFile,
+    start: &Path,
+    outcome: &mut Outcome,
+    tally: fn(&mut Outcome) -> &mut Tally,
+) -> bool {
     // Still the same regular file, and not written to since the scan
     let unchanged = |meta: &fs::Metadata| {
         meta.is_file() && file_id(meta) == file.id && mtime(meta) == file.mtime
     };
     if !recheck(&file.path, start, unchanged, outcome) {
-        return;
+        return false;
     }
     match fs::remove_file(&file.path) {
         Ok(()) => {
-            outcome.old_logs.count += 1;
-            outcome.old_logs.bytes += file.size;
+            let tally = tally(outcome);
+            tally.count += 1;
+            tally.bytes += file.size;
+            return true;
         }
         Err(e) if gone(&e) => outcome.skip(&file.path),
         Err(e) => outcome.fail(&file.path, e),
     }
+    false
 }
 
 // The path no longer exists, or a parent directory on it was replaced by a file
@@ -1925,6 +2089,7 @@ fn print_removals(outcome: &Outcome, plan: &Plan, caches: &caches::CachePlan) {
     out!("Rust target directories removed: {}", outcome.target_dirs);
     out!("Next.js .next directories removed: {}", outcome.next_dirs);
     out!("Old files in log folders removed: {}", outcome.old_logs);
+    out!("o1js prover key files removed: {}", outcome.keys);
     // Only when the caches were looked at: "0 (0 B)" would read as none found
     if caches.home.is_some() && !caches.caches.is_empty() {
         out!("Home caches cleaned: {}", outcome.caches);
@@ -2492,7 +2657,7 @@ mod tests {
             ),
         ];
         assert_eq!(dirs, expected);
-        let summary = |l: &LogFolder| (l.path.clone(), l.files.len(), l.size());
+        let summary = |l: &Folder| (l.path.clone(), l.files.len(), l.size());
         let logs: Vec<_> = plan.logs.iter().map(summary).collect();
         let devnet_old = du(&root.join("svc/logs/devnet/agent/agent.2023-01-01"));
         let mainnet_old = du(&root.join("svc/logs/mainnet/node.2023-01-01"))
@@ -2520,8 +2685,7 @@ mod tests {
             ("web/.next/standalone/node_modules/dep/index.js", 10, now),
             ("app/Cargo.toml", 2, now),
             ("app/target/debug/app", 1000, now),
-            // Below a node_modules with no package.json beside it: a full scan walks in and finds
-            // these, a fast one never sees them
+            // Below a node_modules with no package.json beside it: neither scan goes in
             ("lone/node_modules/native/Cargo.toml", 2, now),
             ("lone/node_modules/native/target/x.o", 10, now),
             ("lone/node_modules/pkg/logs/devnet/old.2023-01-01", 10, old),
@@ -2565,7 +2729,6 @@ mod tests {
         let everything = [
             "app/target",
             "case/Node_Modules/crate/target",
-            "lone/node_modules/native/target",
             "near/node_modules.bak/crate/target",
             "near/old_node_modules/crate/target",
             "web/.next",
@@ -2584,12 +2747,11 @@ mod tests {
         let next = root.join("web/.next");
         let planned = fast.dirs.iter().find(|dir| dir.path == next).unwrap();
         assert_eq!(planned.size, du(&next));
-        let networks = ["lone/node_modules/pkg/logs/devnet", "svc/logs/devnet"];
-        assert_eq!(folders(&full), under(&networks));
+        assert_eq!(folders(&full), under(&["svc/logs/devnet"]));
         assert_eq!(folders(&fast), under(&["svc/logs/devnet"]));
         assert_eq!(fast.logs[0].files.len(), 1);
-        // web's and lone's: the file and the link are not directories
-        assert_eq!((full.kept_modules, fast.kept_modules), (0, 2));
+        // lone's, and with --fast web's: the file and the link are not directories
+        assert_eq!((full.kept_modules, fast.kept_modules), (1, 2));
         assert_eq!(full.warnings, u32::from(!readable));
         assert_eq!(fast.warnings, 0);
         fs::remove_dir_all(root).unwrap();
@@ -2619,7 +2781,7 @@ mod tests {
             .any(|entry| entry.file_name() == "node_modules" && entry.file_type().is_ok());
 
         let meta = fs::symlink_metadata(&web).unwrap();
-        scan_directory(&web, &meta, cutoff(), &mut fast);
+        scan_directory(&web, &meta, false, cutoff(), &mut fast);
 
         chmod(&web, 0o755);
         assert_eq!((fast.kept_modules, fast.warnings), (u32::from(typed), 0));
@@ -2663,8 +2825,8 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_scan_from_inside_a_node_modules_plans_nothing() {
-        let root = scratch("fast-inside");
+    fn a_scan_from_inside_a_node_modules_plans_nothing() {
+        let root = scratch("inside-modules");
         let (old, now) = (cutoff() - DAY, SystemTime::now());
         put(&root.join("web/package.json"), 1, now);
         let modules = root.join("web/node_modules");
@@ -2673,20 +2835,238 @@ mod tests {
         put(&modules.join("pkg/node_modules/dep.js"), 1, now);
         put(&modules.join("pkg/logs/devnet/old.2023-01-01"), 1, old);
 
-        // A full run started there cleans inside the node_modules, as it always has
-        let full = scan(&modules);
-        assert_eq!((full.dirs.len(), full.logs.len()), (2, 1));
         for start in [modules.clone(), modules.join("pkg")] {
-            let fast = scan_fast(&start);
-            let planned = fast.dirs.len() + fast.logs.len();
-            assert_eq!(planned, 0, "{} planned", start.display());
-            assert_eq!((fast.kept_modules, fast.warnings), (0, 0));
+            for plan in [scan(&start), scan_fast(&start)] {
+                assert!(plan.is_empty(), "{} planned", start.display());
+                assert_eq!((plan.kept_modules, plan.warnings), (0, 0));
+            }
         }
         assert!(in_node_modules(Path::new("/a/node_modules")));
         assert!(in_node_modules(Path::new("/a/node_modules/b")));
         assert!(!in_node_modules(Path::new("/a/node_modules_x")));
         assert!(!in_node_modules(Path::new("/a/Node_Modules")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tools_installed_in_a_node_modules_are_kept() {
+        // Homebrew's npm: what it runs from looks like a project with its build output
+        let root = scratch("installed-tools");
+        let now = SystemTime::now();
+        let npm = root.join("homebrew/lib/node_modules/npm");
+        put(&npm.join("package.json"), 1, now);
+        put(&npm.join("node_modules/semver/index.js"), 100, now);
+        put(&npm.join("cache/srs-fp-65536"), 100, now);
+        put(&npm.join("cache/srs-fp-65536.header"), 10, now);
+        put(&root.join("web/package.json"), 1, now);
+        put(&root.join("web/node_modules/a.js"), 1, now);
+        // From above, at and inside its folder
+        let starts = [
+            (root.clone(), 1),
+            (root.join("homebrew"), 1),
+            (root.join("homebrew/lib"), 1),
+            (root.join("homebrew/lib/node_modules"), 0),
+            (npm.clone(), 0),
+        ];
+        for (start, kept) in starts {
+            let plan = scan(&start);
+            let at_root = usize::from(start == root);
+            assert_eq!(plan.dirs.len(), at_root, "{}", start.display());
+            assert_eq!(plan.keys.len(), 0, "{}", start.display());
+            assert_eq!(plan.kept_modules, kept, "{}", start.display());
+            execute(&plan);
+        }
+        assert!(!root.join("web/node_modules").exists());
+        assert!(npm.join("node_modules/semver/index.js").exists());
+        assert!(npm.join("cache/srs-fp-65536").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // The files of an o1js cache entry, as o1js writes them, in dir
+    pub(crate) fn put_key(dir: &Path, name: &str, len: usize) {
+        put(&dir.join(name), len, SystemTime::now());
+        let header = dir.join(format!("{name}.header"));
+        put(&header, 25, SystemTime::now());
+    }
+
+    // One name of each form o1js gives a cache entry, sorted
+    pub(crate) const KEY_NAMES: [&str; 8] = [
+        "lagrange-basis-fp-1024",
+        "lagrange-basis-fq-16384",
+        "srs-fp-65536",
+        "srs-fq-32768",
+        "step-pk-game-proof-program-click",
+        "step-vk-add_program-add2",
+        "wrap-pk-fungibletoken",
+        "wrap-vk-fungibletoken",
+    ];
+
+    #[test]
+    fn an_o1js_cache_entry_is_told_by_its_two_names() {
+        let entries = |names: &[&str]| -> Vec<String> {
+            let found = key_entries(names.iter().map(OsStr::new));
+            found.into_iter().map(String::from).collect()
+        };
+        for name in KEY_NAMES {
+            let header = format!("{name}.header");
+            assert_eq!(entries(&[&header, "other", name]), [name]);
+            // One without the other is no entry
+            assert!(entries(&[name]).is_empty(), "{name}");
+            assert!(entries(&[&header]).is_empty(), "{header}");
+        }
+        for name in [
+            "step-pk-",
+            "step-pk-add.txt",
+            "Step-pk-add",
+            "step-pk-Add",
+            "step-sk-add",
+            "my-step-pk-add",
+            "srs-fp-",
+            "srs-fp-65536a",
+            "srs-fr-65536",
+            "lagrange-basis-fp",
+            "report",
+            "",
+        ] {
+            let header = format!("{name}.header");
+            assert!(entries(&[name, &header]).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_o1js_keys_in_a_project_go_and_all_else_in_their_folder_stays() {
+        let root = scratch("o1js");
+        let outside = scratch("o1js-outside");
+        let now = SystemTime::now();
+        let cache = root.join("agent/cache");
+        put(&root.join("agent/package.json"), 2, now);
+        for (index, name) in KEY_NAMES.iter().enumerate() {
+            put_key(&cache, name, 5000 * (index + 1));
+        }
+        // In the same folder, none an entry: other files, a data file or a header alone, a folder
+        // and a link named as a data file
+        let others = [
+            "README",
+            ".DS_Store",
+            "wrap-pk-alone",
+            "wrap-vk-alone.header",
+        ];
+        for name in others {
+            put(&cache.join(name), 10, now);
+        }
+        put(&cache.join("step-pk-folder/x"), 10, now);
+        put(&cache.join("step-pk-folder.header"), 10, now);
+        link(&cache.join("README"), &cache.join("step-pk-link"));
+        put(&cache.join("step-pk-link.header"), 10, now);
+        // Not next to a package.json: a copy someone keeps, one deeper in a project, and the
+        // project's own folder
+        put_key(&root.join("kept/nft-agent"), "srs-fp-65536", 5000);
+        put_key(&root.join("agent/data/keys"), "srs-fp-65536", 5000);
+        put_key(&root.join("agent"), "srs-fp-65536", 5000);
+        // A linked folder
+        put_key(&outside, "srs-fp-65536", 5000);
+        link(&outside, &root.join("agent/linked"));
+
+        let expected: Vec<PathBuf> = KEY_NAMES
+            .iter()
+            .flat_map(|name| [cache.join(name), cache.join(format!("{name}.header"))])
+            .collect();
+        let bytes: u64 = expected.iter().map(|path| du(path)).sum();
+        for plan in [scan(&root), scan_fast(&root)] {
+            assert_eq!(plan.keys.len(), 1);
+            assert_eq!(plan.keys[0].path, cache);
+            let files = plan.keys[0].files.iter();
+            let planned: Vec<PathBuf> = files.map(|file| file.path.clone()).collect();
+            assert_eq!(planned, expected);
+            assert_eq!((plan.key_bytes(), plan.bytes()), (bytes, bytes));
+            assert!(!plan.is_empty() && plan.dirs.is_empty() && plan.logs.is_empty());
+        }
+        // From the folder itself, as from a log folder, nothing
+        assert!(scan(&cache).is_empty());
+        let before = listing(&root);
+
+        let outcome = execute(&scan(&root));
+
+        let left: Vec<PathBuf> = before
+            .into_iter()
+            .filter(|path| !expected.contains(path))
+            .collect();
+        assert_eq!(listing(&root), left);
+        assert!(outside.join("srs-fp-65536").exists());
+        assert_eq!(counts(&outcome.keys), (16, bytes));
+        assert_eq!(outcome.removed_bytes(), bytes);
+        assert_eq!(outcome.skipped + outcome.warnings, 0);
+        assert!(outcome.failures.is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn an_o1js_header_goes_only_after_its_data_file() {
+        let root = scratch("o1js-pairs");
+        let now = SystemTime::now();
+        put(&root.join("package.json"), 2, now);
+        let cache = root.join("cache");
+        let names = ["step-pk-a", "step-pk-b", "step-pk-c", "step-pk-d"];
+        for name in names {
+            put_key(&cache, name, 5000);
+        }
+        let header = |name: &str| cache.join(format!("{name}.header"));
+        let plan = scan(&root);
+        // Since the scan a's data was written again, b's header, and c's data is gone
+        touch(&cache.join("step-pk-a"), now + SECOND);
+        touch(&header("step-pk-b"), now + SECOND);
+        fs::remove_file(cache.join("step-pk-c")).unwrap();
+
+        let outcome = execute(&plan);
+
+        assert!(cache.join("step-pk-a").exists() && header("step-pk-a").exists());
+        assert!(!cache.join("step-pk-b").exists() && header("step-pk-b").exists());
+        assert!(header("step-pk-c").exists());
+        assert!(!cache.join("step-pk-d").exists() && !header("step-pk-d").exists());
+        assert_eq!((outcome.keys.count, outcome.skipped), (3, 3));
+
+        // A data file that cannot be removed keeps its header, and the run fails
+        let plan = scan(&root);
+        assert_eq!(plan.keys[0].files.len(), 2);
+        chmod(&cache, 0o555);
+        let outcome = execute(&plan);
+        let stuck = cache.join("step-pk-a").exists(); // false when the tests run as root
+        chmod(&cache, 0o755);
+        assert_eq!(header("step-pk-a").exists(), stuck);
+        assert_eq!(outcome.failures.len(), usize::from(stuck));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hard_linked_o1js_key_frees_its_space_with_its_last_link() {
+        let root = scratch("o1js-links");
+        let outside = scratch("o1js-links-outside");
+        for project in ["a", "b"] {
+            put(
+                &root.join(project).join("package.json"),
+                2,
+                SystemTime::now(),
+            );
+        }
+        let (a, b) = (root.join("a/cache"), root.join("b/cache"));
+        put_key(&a, "srs-fp-65536", 50_000);
+        put_key(&a, "srs-fq-32768", 90_000);
+        put(&b.join("srs-fp-65536.header"), 25, SystemTime::now());
+        fs::hard_link(a.join("srs-fp-65536"), b.join("srs-fp-65536")).unwrap();
+        fs::hard_link(a.join("srs-fq-32768"), outside.join("kept")).unwrap();
+
+        let plan = scan(&root);
+
+        // The first is counted once, the second, with a link elsewhere, not at all
+        let expected = du(&a.join("srs-fp-65536"))
+            + du(&a.join("srs-fp-65536.header"))
+            + du(&a.join("srs-fq-32768.header"))
+            + du(&b.join("srs-fp-65536.header"));
+        assert_eq!(plan.keys.len(), 2);
+        assert_eq!(plan.key_bytes(), expected);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]
@@ -2891,7 +3271,13 @@ mod tests {
             dev: dev + 1,
             ..Plan::default()
         };
-        scan_directory(&root, &fs::metadata(&root).unwrap(), cutoff(), &mut plan);
+        scan_directory(
+            &root,
+            &fs::metadata(&root).unwrap(),
+            false,
+            cutoff(),
+            &mut plan,
+        );
         assert!(plan.dirs.is_empty() && plan.logs.is_empty());
         assert!(plan.warnings > 0);
         // The fast walk never opens a node_modules it meets: one on another device is kept too
@@ -2902,7 +3288,13 @@ mod tests {
             ..Plan::default()
         };
         let web = root.join("web");
-        scan_directory(&web, &fs::metadata(&web).unwrap(), cutoff(), &mut fast);
+        scan_directory(
+            &web,
+            &fs::metadata(&web).unwrap(),
+            false,
+            cutoff(),
+            &mut fast,
+        );
         assert!(fast.dirs.is_empty());
         assert_eq!((fast.kept_modules, fast.warnings), (1, 0));
         // A subdirectory of a log folder on another device
@@ -3183,16 +3575,18 @@ mod tests {
     }
 
     #[test]
-    fn the_total_removed_adds_all_four_kinds() {
+    fn the_total_removed_adds_every_kind() {
         let tally = |bytes| Tally { count: 1, bytes };
         let outcome = Outcome {
             node_modules: tally(1),
             next_dirs: tally(2),
             target_dirs: tally(4),
             old_logs: tally(8),
+            keys: tally(16),
+            caches: tally(32),
             ..Outcome::default()
         };
-        assert_eq!(outcome.removed_bytes(), 15);
+        assert_eq!(outcome.removed_bytes(), 63);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-# mclean: previews, confirms and removes node_modules (not with --fast), .next and target build output and every file
-# older than 30 days in logs/devnet, logs/testnet and logs/mainnet below the current directory, then the home caches
-# programs download or rebuild (each skipped while a program uses it), prunes Docker, then on macOS thins local Time
-# Machine snapshots (counting Docker's space) and waits for Docker to return the space.
+# mclean: previews, confirms and removes node_modules (not with --fast), .next and target build output, every file
+# older than 30 days in logs/devnet, logs/testnet and logs/mainnet and the prover keys o1js cached in projects below the
+# current directory, then the home caches programs download or rebuild (each skipped while a program uses it), prunes
+# Docker, then on macOS thins local Time Machine snapshots (counting Docker's space) and waits for Docker to return the
+# space.
 # `mclean info` reports, read-only, what fills the Mac's disk and what else could be freed by hand.
 # Style: ai-env/Makefile (`make help` lists targets from `## comments`); GNU make 3.81 (macOS /usr/bin/make) and 4.x.
 .PHONY: help build test fmt clippy check install

@@ -181,6 +181,17 @@ pub(crate) const CACHES: &[Cache] = &[
         // A program using the SP1 SDK can have any name: one that mentions SP1 may be one
         marks: &["sp1", "SP1"],
     },
+    // Where o1js caches unless a program names a folder; those in projects are the scan's
+    Cache {
+        path: "Library/Caches/o1js",
+        what: "o1js's prover keys",
+        back: "o1js computes them again at the next compile, which can take minutes",
+        shape: Shape::Whole,
+        // zkapp-cli's names
+        programs: &["zk", "zkapp", "zkapp-cli"],
+        // A program using o1js can have any name, as with SP1
+        marks: &["o1js"],
+    },
     Cache {
         path: ".pulumi/plugins",
         what: "Pulumi's plugins",
@@ -2308,6 +2319,21 @@ mod tests {
             let line = skipped_in(&plan, path);
             assert!(line.ends_with("in use by cross (pid 75)"), "{line}");
         }
+        // o1js: a program whose arguments name it, or zkapp-cli
+        put(&home.join("Library/Caches/o1js/srs-fp-65536"), 3000, new());
+        let path = "Library/Caches/o1js";
+        for (line, user) in [
+            ("node /x/node_modules/o1js/dist/node/index.js", "index"),
+            ("node /opt/homebrew/bin/zk deploy", "zk"),
+        ] {
+            let line = skipped_in(&plan_with(home, &[proc(76, 1, line)], None), path);
+            assert!(
+                line.ends_with(&format!("in use by {user} (pid 76)")),
+                "{line}"
+            );
+        }
+        let plan = plan_with(home, &[proc(76, 1, "node server.js")], None);
+        assert!(planned(&plan, path).has_work());
         // Several users: the first, and how many more
         let lines = [
             proc(70, 1, "cargo build"),
