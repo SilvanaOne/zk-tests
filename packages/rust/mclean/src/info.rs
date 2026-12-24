@@ -160,6 +160,8 @@ pub(crate) struct Places {
     pub(crate) cloud_guard: bool,
     pub(crate) uid: u32,
     pub(crate) system: Vec<(PathBuf, Take)>,
+    // The folders of macOS and installed programs, which mclean's scan leaves alone
+    pub(crate) guarded: guards::System,
     // The per-user temp folder T and cache folder C
     pub(crate) temp: Option<PathBuf>,
     pub(crate) cache: Option<PathBuf>,
@@ -232,6 +234,7 @@ pub(crate) fn main(scope: Scope) -> ExitCode {
             .iter()
             .map(|&(path, take)| (PathBuf::from(path), take))
             .collect(),
+        guarded: guards::System::below(Path::new("/")),
         temp,
         cache,
     };
@@ -1598,12 +1601,13 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
         }
         let in_project = path.parent().is_some_and(|up| packages.contains(up));
         // What mclean's scan leaves alone, run in the home folder: the home caches, folders set
-        // aside, ~/Library and the hidden folders in home, app bundles, a node_modules with no
-        // package.json beside it
+        // aside, ~/Library, the hidden folders and those for apps and media in home, the system
+        // folders, app bundles, a node_modules with no package.json beside it
         let untouched = cache_ids.contains(&id)
             || is_aside(name)
             || path.starts_with(&library)
-            || (path.parent() == Some(home.as_path()) && name.as_bytes().starts_with(b"."))
+            || (path.parent() == Some(home.as_path()) && guards::apart_at_home(name))
+            || places.guarded.over(&path).is_some()
             || super::is_app_bundle(&path, name)
             || (name == "node_modules" && !in_project);
         // Build output and log folders as mclean's scan finds them, the root itself included
@@ -1665,9 +1669,10 @@ struct Item {
     build: Option<usize>,
     git: bool,
     logs: bool,
-    // In what mclean's scan leaves alone: a home cache, a folder set aside, ~/Library or a hidden
-    // folder in the home folder, an app bundle, a node_modules with no package.json beside it. No
-    // build output, log folder or o1js cache is found there.
+    // In what mclean's scan leaves alone: a home cache, a folder set aside, a system folder,
+    // ~/Library, a hidden folder or one for apps or media in the home folder, an app bundle, a
+    // node_modules with no package.json beside it. No build output, log folder or o1js cache is
+    // found there.
     untouched: bool,
     // A package.json is beside it: mclean's scan cleans an o1js cache in it
     in_project: bool,
@@ -1980,12 +1985,13 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
                 batch.cloud.push(path);
                 continue;
             }
-            // The home folder's Library and hidden folders, where the walk meets the home folder in
-            // a folder holding it; an app bundle, which mclean's scan never enters
+            // The home folder's Library, hidden folders and those for apps and media, where the
+            // walk meets the home folder in a folder holding it; an app bundle, which mclean's scan
+            // never enters
             let untouched = item.untouched
                 || rules.caches.contains(&id)
                 || is_aside(name)
-                || (item.home && (name == "Library" || name.as_bytes().starts_with(b".")))
+                || (item.home && guards::apart_at_home(name))
                 || super::is_app_bundle(&path, name)
                 || (name == "node_modules" && !found.0);
             let build = build_kind(name, found).filter(|_| free && !untouched);
@@ -2955,7 +2961,7 @@ fn render(
         }
     }
     lines.push(
-        "  Run mclean -n (or mclean -n --fast) in a project folder to see the list.".to_string(),
+        "  Run mclean -n (or mclean -n --fast) in a project folder to see the list. A folder in use stays.".to_string(),
     );
     match &probes.docker {
         Ok(docker) => {
@@ -3678,6 +3684,7 @@ Build Cache     0         0         0B        0B
             cloud_guard: true,
             uid: getuid(),
             system: Vec::new(),
+            guarded: guards::System::below(Path::new("/")),
             temp: None,
             cache: None,
         }
@@ -4439,8 +4446,8 @@ Build Cache     0         0         0B        0B
             ("web/package.json", new),
             ("web/node_modules/a/package.json", new),
             ("web/node_modules/a/node_modules/f", new),
-            (".git/x/package.json", new),
-            (".git/x/node_modules/f", new),
+            ("repo/.git/x/package.json", new),
+            ("repo/.git/x/node_modules/f", new),
             ("logs/devnet/old.log", old),
             ("logs/devnet/new.log", new),
             ("logs/devnet/.git/old", old),
@@ -4590,8 +4597,8 @@ Build Cache     0         0         0B        0B
                 "node_modules/m/f",
                 "Cargo.toml",
                 "target/debug/f",
-                ".git/x/package.json",
-                ".git/x/node_modules/f",
+                "repo/.git/x/package.json",
+                "repo/.git/x/node_modules/f",
                 "app/package.json",
                 "app/node_modules/f",
                 // Left alone by mclean's scan from the home folder: programs' data, a home cache
@@ -4604,6 +4611,9 @@ Build Cache     0         0         0B        0B
                 "go/pkg/mod/m@v1/node_modules/f",
                 "app/.mclean-removing-1-0/package.json",
                 "app/.mclean-removing-1-0/node_modules/f",
+                // The user's own apps, which may hold tools with their packages
+                "Applications/tool/package.json",
+                "Applications/tool/node_modules/f",
             ],
         );
         // An app bundle as a root, and a project named like a domain, which is no bundle
@@ -4620,11 +4630,35 @@ Build Cache     0         0         0B        0B
                 "site.app/node_modules/f",
             ],
         );
+        // A system folder, and a temporary one in another
+        let (opt, folders) = (root.join("opt/homebrew"), root.join("private/var/folders"));
+        for place in [&opt, &folders] {
+            fill(
+                place,
+                &[
+                    "tool/package.json",
+                    "tool/node_modules/f",
+                    "tool/logs/devnet/f",
+                ],
+            );
+            put(&place.join("tool/logs/devnet/old"), 9_000, cutoff() - DAY);
+            put_key(&place.join("tool/cache"), "srs-fp-65536", 9_000);
+        }
         let mut places = places(&home);
-        places.system = vec![(tmp.clone(), Take::Owned)];
+        places.system = vec![
+            (tmp.clone(), Take::Owned),
+            (opt.clone(), Take::Whole),
+            (folders.clone(), Take::Whole),
+        ];
+        places.guarded = guards::System::below(&root);
         let run = measure(&places, Scope::Default, None);
-        let plans = [&home, &tmp]
-            .map(|start| plan_cleanup(start, cutoff(), Modules::Remove, Avoid::new(Some(&home))));
+        let plans = [&home, &tmp, &opt, &folders].map(|start| {
+            let avoid = Avoid {
+                system: guards::System::below(&root),
+                ..Avoid::new(Some(&home))
+            };
+            plan_cleanup(start, cutoff(), Modules::Remove, avoid)
+        });
         let kinds = [Kind::NodeModules, Kind::Next, Kind::Target];
         for (tally, kind) in run.report.builds.iter().zip(kinds) {
             let dirs: Vec<&BuildDir> = plans
@@ -4639,7 +4673,10 @@ Build Cache     0         0         0B        0B
             assert_eq!((tally.count, tally.bytes), planned, "{}", kind.name());
         }
         let counts: Vec<u32> = run.report.builds.iter().map(|tally| tally.count).collect();
-        assert_eq!(counts, [4, 1, 1]);
+        assert_eq!(counts, [5, 1, 1]);
+        // The temporary folder's only
+        assert_eq!((run.report.old_logs.count, run.report.keys.count), (1, 1));
+        assert_eq!(plans.iter().map(|plan| plan.logs.len()).sum::<usize>(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5341,7 +5378,7 @@ Build Cache     0         0         0B        0B
                 size(2 * GIB)
             ),
             "             pulumi installs a version a program needs".to_string(),
-            "  Run mclean -n (or mclean -n --fast) in a project folder to see the list.".to_string(),
+            "  Run mclean -n (or mclean -n --fast) in a project folder to see the list. A folder in use stays.".to_string(),
             "  Docker, context desktop-linux (docker system df):".to_string(),
             "    Local Volumes   7         2         5.3GB     4.9GB (92%)".to_string(),
             // Could be freed by hand, largest first in each group, ties by text

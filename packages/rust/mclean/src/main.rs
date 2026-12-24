@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -7,7 +7,7 @@ use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,8 +26,9 @@ macro_rules! err {
     }};
 }
 
-// The home caches and mclean info, after the macros they use
+// The home caches, the scan's guards and mclean info, after the macros they use
 mod caches;
+mod guards;
 #[cfg(target_os = "macos")]
 mod info;
 
@@ -74,7 +75,9 @@ Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]
 Scans the current directory and everything below it, prints what it would do, and asks first.
 In this order, it:
   removes build directories: node_modules (not with --fast) and .next next to a package.json,
-  target next to a Cargo.toml
+  target next to a Cargo.toml. One stays while a program uses it (a build that runs, a dev
+  server), or if git tracks files in it; a target's deploy/*-keypair.json files, the addresses
+  of Solana programs, always stay
   removes every regular file older than 30 days (last modified), whatever its name, at any
   depth, in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and
   FIFOs stay
@@ -92,9 +95,10 @@ In this order, it:
   on macOS, waits up to 60 s for Docker to return the pruned space to macOS, and reports it
 A confirmed run on macOS prints the free space before and after, on the home folder's volume
 too if the caches are on another. The preview asks Docker for its disk usage, which can wake
-Docker Desktop's VM; ps says which programs run, before the preview and again before the caches
-go. ps sees no program inside a container: a cache counts as used by one only while the command
-that mounts it runs, not for a detached container. Mounting a folder holding the cache counts,
+Docker Desktop's VM; ps says which programs run and lsof what they have open, before the preview
+and again before the build directories and the caches go. Neither sees a program inside a
+container: a folder counts as used by one only while the command that mounts it runs, not for a
+detached container. Mounting a folder holding it counts,
 as does mounting the home folder or a folder above it other than / with docker, podman, nerdctl,
 Lima's, colima, container, finch or cross.
 Sizes are allocated blocks at scan time, a hard-linked file once, only when all its links are
@@ -107,7 +111,10 @@ such as npm in Homebrew's. Started inside a node_modules, it plans nothing there
 directory goes whole, with any .git or node_modules inside it.
 It leaves the home caches to their own step, and in a home folder (HOME, or the one the user
 database gives the folder's owner) it skips Library and the hidden folders, where programs keep
-their data.
+their data, and Applications, Pictures, Movies and Music. Started inside Library or a hidden
+folder, it cleans only the git checkouts below it.
+On macOS it never scans /Applications, /Library, /System, /opt, /usr, /private/etc, /private/var
+(but the temporary folders in it), /nix, /bin, /sbin and /cores, wherever it starts.
 Run it at or above a logs directory, and above a folder of prover keys: from inside logs/devnet
 or that folder it finds none of those files.
 
@@ -211,16 +218,34 @@ struct Plan {
     // sized: with Modules::Keep (--fast) all, else those with no package.json beside them
     modules: Modules,
     kept_modules: u32,
-    // Where the walk does not go; why it did not start, the start being in a home cache or in a
-    // folder set aside; and the home folders whose Library and hidden folders it passed by
+    // The build folders and keypairs that stay, a line each, and how many a program uses
+    kept: Vec<String>,
+    in_use: u32,
+    // Where the walk does not go; why it did not start, the start being in a home cache, a folder
+    // set aside or a system folder; and the home folders whose Library and the like it passed by,
+    // and the system folders
     avoid: Avoid,
     held: Option<String>,
     passed_homes: Vec<PathBuf>,
+    passed_system: Vec<PathBuf>,
+    // The folder with programs' data the scan started in, ~/Library or a hidden one in a home
+    // folder: only the git checkouts below it are the user's work
+    data: Option<PathBuf>,
+}
+
+// What the folder the walk is in is part of
+#[derive(Clone, Copy)]
+struct Place {
+    // A package.json is beside it
+    in_project: bool,
+    // It is not, or is in a git checkout, in a folder with programs' data
+    ours: bool,
 }
 
 // Where the scan does not go. The home caches: their own step cleans HOME's, whatever it decides
-// about each. In a home folder, its Library and hidden folders: programs keep their data in them,
-// and tools they install keep node_modules by a package.json. A home folder is HOME, or the one
+// about each. The system folders. In a home folder, its Library and hidden folders: programs keep
+// their data in them, and tools they install keep node_modules by a package.json; and its folders
+// for apps and media. A home folder is HOME, or the one
 // the user database gives a folder's owner: run as root (sudo -i, su), HOME is root's, and a walk
 // from /Users passes every user's.
 struct Avoid {
@@ -234,6 +259,9 @@ struct Avoid {
     // they own, so no folder the walk never reaches is read
     owners: HashMap<u32, Option<(u64, u64)>>,
     database: fn(u32) -> Option<PathBuf>,
+    // The folders of macOS and installed programs, and the build folders programs use
+    system: guards::System,
+    uses: guards::Uses,
 }
 
 impl Default for Avoid {
@@ -244,6 +272,8 @@ impl Default for Avoid {
             cleaned: None,
             owners: HashMap::new(),
             database: database_home,
+            system: guards::System::below(Path::new("/")),
+            uses: guards::Uses::default(),
         }
     }
 }
@@ -284,6 +314,16 @@ impl Avoid {
             .iter()
             .find(|(home, _)| *home == id)
             .map(|(_, home)| home.as_path())
+    }
+
+    // The home folder start is in, if any, and the entry of it that holds start or is it. Known
+    // home folders only: holding looks up those above start.
+    fn home_entry<'a>(&self, start: &'a Path) -> Option<(&'a Path, &'a OsStr)> {
+        start.ancestors().find_map(|entry| {
+            let id = folder_id(entry.parent()?)?;
+            let known = self.homes.iter().any(|(home, _)| *home == id);
+            known.then_some((entry, entry.file_name()?))
+        })
     }
 
     // Why a walk from start would plan what another step handles: start is in a home cache, or in a
@@ -690,13 +730,25 @@ fn main() -> ExitCode {
     let macos = cfg!(target_os = "macos");
     let cutoff = log_cutoff(SystemTime::now());
     let path_var = std::env::var_os("PATH");
-    let ps = || probe("ps", &caches::PS_ARGS);
+    let ps = caches::list_processes;
+    // The preview asks once, for the build folders and for the caches
+    let listed = Arc::new(OnceLock::new());
+    let preview_ps = move || -> Result<String, String> { listed.get_or_init(ps).clone() };
     let home = caches::home_folder();
     // The scan leaves the home caches to their own step, whatever it decides about each, and the
     // programs' data in each home folder alone
-    let avoid = Avoid::new(home.as_ref().ok().map(|home| home.path.as_path()));
+    let home_path = home.as_ref().ok().map(|home| home.path.as_path());
+    let scan_ps = preview_ps.clone();
+    let preview = Cell::new(true);
+    let avoid = Avoid {
+        uses: guards::Uses::asking(home_path, move || {
+            let running = if preview.take() { scan_ps() } else { ps() }?;
+            Ok((running, probe("lsof", &guards::LSOF_ARGS)?))
+        }),
+        ..Avoid::new(home_path)
+    };
     let (plan, caches) = thread::scope(|threads| {
-        let sizing = threads.spawn(|| caches::plan(home, ps, path_var.as_deref(), cutoff));
+        let sizing = threads.spawn(|| caches::plan(home, preview_ps, path_var.as_deref(), cutoff));
         let plan = plan_cleanup(&start, cutoff, modules, avoid);
         (plan, sizing.join())
     });
@@ -863,12 +915,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     Ok(mode)
 }
 
-// Walks dir and plans what to remove; in_project: a package.json is beside dir. It only reads: an
-// unreadable directory is a warning and the walk goes on.
+// Walks dir and plans what to remove; place: what dir is part of. It only reads: an unreadable
+// directory is a warning and the walk goes on.
 fn scan_directory(
     dir: &Path,
     meta: &fs::Metadata,
-    in_project: bool,
+    place: Place,
     cutoff: SystemTime,
     plan: &mut Plan,
 ) {
@@ -883,8 +935,13 @@ fn scan_directory(
             .any(|entry| entry.file_name() == name && entry.file_type().is_ok_and(|t| t.is_file()))
     };
     let in_package = has_file("package.json");
+    // Where programs keep their data, a git checkout is the user's work, unless that folder itself
+    // is one: a tool installed so, as ~/.nvm
+    let ours = place.ours
+        || (plan.data.as_deref() != Some(dir)
+            && entries.iter().any(|entry| entry.file_name() == ".git"));
     // A key folder outside a project is a copy someone keeps: o1js writes where a program runs
-    if in_project {
+    if place.in_project && ours {
         plan_keys(dir, &entries, plan);
     }
     for entry in &entries {
@@ -898,9 +955,9 @@ fn scan_directory(
             continue;
         }
         // Programs keep their data, and tools they installed, in these: a node_modules there is no
-        // build output
+        // build output. In the folders for media, macOS asks before a program may read them.
         if let Some(home) = &at_home
-            && (file_name == "Library" || file_name.as_encoded_bytes().starts_with(b"."))
+            && guards::apart_at_home(&file_name)
         {
             if !plan.passed_homes.contains(home) {
                 plan.passed_homes.push(home.clone());
@@ -912,8 +969,8 @@ fn scan_directory(
         // keeps every other one too. A kept one is never opened, so nothing below it is found. The
         // checks below guard what is entered or removed: a kept one on another volume, gone since
         // the listing, or that cannot be stat'ed needs no warning.
-        if file_name == "node_modules" && (plan.modules == Modules::Keep || !in_package) {
-            plan.kept_modules += 1;
+        if file_name == "node_modules" && (plan.modules == Modules::Keep || !in_package || !ours) {
+            plan.kept_modules += u32::from(ours);
             continue;
         }
         let path = entry.path();
@@ -930,6 +987,27 @@ fn scan_directory(
                 continue;
             }
         };
+        // From /, a folder of macOS's Data volume / shows: the walk meets it there
+        if plan.start == Path::new("/") && firmlinked(&path, &meta) {
+            continue;
+        }
+        // A folder of macOS or installed programs: only the temporary ones in it are scanned
+        if plan.avoid.system.holds(&meta) {
+            for inner in plan.avoid.system.scanned_in(&path) {
+                if let Ok(meta) = fs::symlink_metadata(&inner)
+                    && meta.is_dir()
+                    && meta.dev() == plan.dev
+                {
+                    let place = Place {
+                        in_project: false,
+                        ours,
+                    };
+                    scan_directory(&inner, &meta, place, cutoff, plan);
+                }
+            }
+            plan.passed_system.push(path);
+            continue;
+        }
         if meta.dev() != plan.dev {
             warn_other_volume(&path, &mut plan.warnings);
             continue;
@@ -942,10 +1020,6 @@ fn scan_directory(
         if is_app_bundle(&path, &file_name) {
             continue;
         }
-        // From /, a folder of macOS's Data volume / shows: the walk meets it there
-        if plan.start == Path::new("/") && firmlinked(&path, &meta) {
-            continue;
-        }
         // node_modules and .next next to a package.json, target next to a Cargo.toml, and the
         // devnet, testnet and mainnet folders directly inside a logs directory
         let kind = match &*file_name.to_string_lossy() {
@@ -955,19 +1029,73 @@ fn scan_directory(
             "target" if has_file("Cargo.toml") => Kind::Target,
             ".git" => continue,
             "devnet" | "testnet" | "mainnet" if in_logs => {
-                scan_log_folder(path, cutoff, plan);
+                if ours {
+                    scan_log_folder(path, cutoff, plan);
+                }
                 continue;
             }
             _ => {
                 // Recursively process subdirectories
-                scan_directory(&path, &meta, in_package, cutoff, plan);
+                let place = Place {
+                    in_project: in_package,
+                    ours,
+                };
+                scan_directory(&path, &meta, place, cutoff, plan);
                 continue;
             }
         };
+        // A program's own, where programs keep their data
+        if !ours {
+            continue;
+        }
+        if let Some(why) = why_kept(kind, &path, plan) {
+            plan.kept
+                .push(format!("Keep {}: {}: {why}", kind.name(), path.display()));
+            continue;
+        }
         // The one sign of life in a scan that takes a minute or more
         err!("Sizing {}: {}", kind.name(), path.display());
         let dev = plan.dev;
         plan_build_dir(kind, path, &meta, dev, plan);
+    }
+}
+
+// Why a build folder stays, if it does: a program uses it, git tracks files in it, or nobody can
+// tell
+fn why_kept(kind: Kind, path: &Path, plan: &mut Plan) -> Option<String> {
+    match plan.avoid.uses.of(kind, path, Duration::MAX) {
+        Ok(None) => {}
+        Ok(Some(users)) => {
+            plan.in_use += 1;
+            return Some(users);
+        }
+        Err(e) => {
+            warn_untold(&plan.avoid.uses, &e, &mut plan.warnings);
+            return Some(UNTOLD.to_string());
+        }
+    }
+    match guards::tracked(path) {
+        Ok(0) => None,
+        Ok(1) => Some("git tracks 1 file in it".to_string()),
+        Ok(files) => Some(format!("git tracks {files} files in it")),
+        Err(e) => {
+            let message = format!(
+                "not removing {}: cannot tell whether git tracks files in it: {e}",
+                path.display()
+            );
+            warn(&mut plan.warnings, &message);
+            Some("cannot tell whether git tracks files in it".to_string())
+        }
+    }
+}
+
+const UNTOLD: &str = "cannot tell which programs use it";
+
+// Warns, once a run, that build folders stay because ps or lsof failed
+fn warn_untold(uses: &guards::Uses, e: &str, warnings: &mut u32) {
+    if !uses.warned.replace(true) {
+        let message = format!("build folders left alone: cannot tell which programs use them: {e}");
+        warn(warnings, &message);
     }
 }
 
@@ -985,11 +1113,33 @@ fn plan_build_dir(kind: Kind, path: PathBuf, meta: &fs::Metadata, dev: u64, plan
         warn(&mut plan.warnings, &message);
         return;
     };
+    let mut size = disk_bytes(meta) + contents;
+    if kind == Kind::Target {
+        match guards::beside_keypairs(&path) {
+            Ok(None) => {}
+            Ok(Some(contents)) => {
+                plan.kept.push(format!(
+                    "Keep {} Solana program keypair(s) in {}: no build makes the same one again",
+                    contents.keypairs.len(),
+                    path.join("deploy").display()
+                ));
+                if contents.going.is_empty() {
+                    return;
+                }
+                size = size.saturating_sub(contents.staying(&path));
+            }
+            Err(e) => {
+                let message = format!("not removing {}: {e}", path.display());
+                warn(&mut plan.warnings, &message);
+                return;
+            }
+        }
+    }
     merge_shared(&mut plan.shared, shared);
     plan.dirs.push(BuildDir {
         kind,
         path,
-        size: disk_bytes(meta) + contents,
+        size,
         id: file_id(meta),
     });
 }
@@ -1263,6 +1413,28 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
     if plan.held.is_some() {
         return plan;
     }
+    // One in a system folder, or among a user's own apps, is in what belongs to installed programs
+    if let Some(folder) = plan.avoid.system.over(start) {
+        plan.held = Some(format!(
+            "macOS and installed programs keep their files in {}",
+            folder.display()
+        ));
+        return plan;
+    }
+    let mut ours = true;
+    if let Some((folder, name)) = plan.avoid.home_entry(start) {
+        if name == "Applications" {
+            plan.held = Some(format!("installed programs are in {}", folder.display()));
+            return plan;
+        }
+        if guards::holds_data(name) {
+            ours = start
+                .ancestors()
+                .take_while(|above| *above != folder)
+                .any(guards::is_checkout);
+            plan.data = Some(folder.to_path_buf());
+        }
+    }
     // A start inside a node_modules is all node_modules: nothing below it is build output, even
     // next to a package's own package.json
     if in_node_modules(start) {
@@ -1280,7 +1452,11 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
     };
     plan.dev = meta.dev();
     // As for a log folder, a key folder is found from above it, not from inside
-    scan_directory(start, &meta, false, cutoff, &mut plan);
+    let place = Place {
+        in_project: false,
+        ours,
+    };
+    scan_directory(start, &meta, place, cutoff, &mut plan);
     settle_shared(&mut plan);
     plan
 }
@@ -1354,9 +1530,26 @@ fn print_file_plan(plan: &Plan) {
     }
     for home in &plan.passed_homes {
         out!(
-            "Not scanned: {}/Library and the hidden folders in {}, where programs keep their data",
-            home.display(),
+            "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data",
             home.display()
+        );
+    }
+    if !plan.passed_system.is_empty() {
+        let mut folders: Vec<String> = plan
+            .passed_system
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect();
+        folders.sort();
+        out!(
+            "Not scanned: {}, where macOS and installed programs keep their files",
+            folders.join(", ")
+        );
+    }
+    if let Some(folder) = &plan.data {
+        out!(
+            "Not scanned: anything but git checkouts in {}, where programs keep their data",
+            folder.display()
         );
     }
     for dir in &plan.dirs {
@@ -1382,6 +1575,9 @@ fn print_file_plan(plan: &Plan) {
             format_size(folder.size()),
             folder.path.display()
         );
+    }
+    for line in &plan.kept {
+        out!("{line}");
     }
     // Counted, never listed or sized: a list would push the Remove lines off screen, and a size
     // needs the walk that is skipped
@@ -1536,9 +1732,30 @@ fn is_yes(answer: &str) -> bool {
 // Removes what the plan lists. Each item is checked again first: the answer may come minutes
 // after the scan.
 fn execute(plan: &Plan) -> Outcome {
-    let mut outcome = Outcome::default();
+    // What the preview already left alone counts too
+    let mut outcome = Outcome {
+        in_use: plan.in_use,
+        ..Outcome::default()
+    };
+    // Programs started since the preview: each removal can take a minute, so the answer is renewed
+    let uses = &plan.avoid.uses;
+    uses.forget();
     for dir in &plan.dirs {
-        remove_build_dir(dir, &plan.start, &mut outcome);
+        let why = match uses.of(dir.kind, &dir.path, guards::RECENT) {
+            Ok(None) => {
+                remove_build_dir(dir, &plan.start, &mut outcome);
+                continue;
+            }
+            Ok(Some(users)) => {
+                outcome.in_use += 1;
+                users
+            }
+            Err(e) => {
+                warn_untold(uses, &e, &mut outcome.warnings);
+                UNTOLD.to_string()
+            }
+        };
+        out!("Keep {}: {}: {why}", dir.kind.name(), dir.path.display());
     }
     for folder in &plan.logs {
         out!(
@@ -1584,6 +1801,20 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
     if !recheck(&dir.path, start, same_dir, outcome) {
         return;
     }
+    // Asked again: a build may have made a keypair since the scan
+    if dir.kind == Kind::Target {
+        match guards::beside_keypairs(&dir.path) {
+            Ok(None) => {}
+            Ok(Some(contents)) => {
+                remove_beside_keypairs(dir, &contents, outcome);
+                return;
+            }
+            Err(e) => {
+                outcome.fail(&dir.path, e);
+                return;
+            }
+        }
+    }
     if let Err(e) = fs::remove_dir_all(&dir.path) {
         // Gone since the check: nothing was removed, so nothing is counted
         if gone(&e) {
@@ -1617,6 +1848,37 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
     let tally = outcome.tally(dir.kind);
     tally.count += 1;
     tally.bytes += dir.size;
+}
+
+// Removes what a target holds beside its keypairs
+fn remove_beside_keypairs(dir: &BuildDir, contents: &guards::Contents, outcome: &mut Outcome) {
+    let mut failed = None;
+    for path in &contents.going {
+        // Never through a symlink: what it points to stays
+        let removed = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)
+                .or_else(|_| force_remove_dir(path))
+                .map_err(|e| e.to_string()),
+            Ok(_) => fs::remove_file(path).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = removed
+            && fs::symlink_metadata(path).is_ok()
+        {
+            failed.get_or_insert(format!("{}: {e}", path.display()));
+        }
+    }
+    let left = if failed.is_some() {
+        left_behind(&dir.path, dir.id, dir.size).saturating_sub(contents.staying(&dir.path))
+    } else {
+        0
+    };
+    let tally = outcome.tally(dir.kind);
+    tally.bytes += dir.size.saturating_sub(left);
+    match failed {
+        None => tally.count += 1,
+        Some(e) => outcome.fail(&dir.path, e),
+    }
 }
 
 // After a failed removal: what is left of the folder at path (device and inode id, size bytes when
@@ -2354,13 +2616,18 @@ fn wait_within(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStat
 mod tests {
     use super::*;
 
-    use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     pub(crate) const DAY: Duration = Duration::from_hours(24);
     const SECOND: Duration = Duration::from_secs(1);
+
+    // A folder in no project, and in none with programs' data
+    const OURS: Place = Place {
+        in_project: false,
+        ours: true,
+    };
 
     // A fixed cut-off in whole seconds (14 Nov 2023), so mtimes compare exactly on any filesystem
     pub(crate) fn cutoff() -> SystemTime {
@@ -2781,7 +3048,7 @@ mod tests {
             .any(|entry| entry.file_name() == "node_modules" && entry.file_type().is_ok());
 
         let meta = fs::symlink_metadata(&web).unwrap();
-        scan_directory(&web, &meta, false, cutoff(), &mut fast);
+        scan_directory(&web, &meta, OURS, cutoff(), &mut fast);
 
         chmod(&web, 0o755);
         assert_eq!((fast.kept_modules, fast.warnings), (u32::from(typed), 0));
@@ -3274,7 +3541,7 @@ mod tests {
         scan_directory(
             &root,
             &fs::metadata(&root).unwrap(),
-            false,
+            OURS,
             cutoff(),
             &mut plan,
         );
@@ -3291,7 +3558,7 @@ mod tests {
         scan_directory(
             &web,
             &fs::metadata(&web).unwrap(),
-            false,
+            OURS,
             cutoff(),
             &mut fast,
         );
@@ -4250,10 +4517,14 @@ com.apple.TimeMachine.2026-10-31-150200.local
             assert_eq!(plan.passed_homes, std::slice::from_ref(&home));
             assert_eq!(plan.held, None);
         }
-        // Below it, a hidden folder or ~/Library is scanned as any other; a cache still is not
-        let plan = plan_cleanup(&home.join(".config"), cutoff(), Modules::Remove, avoid());
-        assert_eq!(planned(&plan), [home.join(".config/tool/node_modules")]);
-        assert!(plan.passed_homes.is_empty());
+        // Started in a hidden folder or ~/Library: what is in no git checkout stays
+        for folder in [".config", ".config/tool", "Library/x"] {
+            let plan = plan_cleanup(&home.join(folder), cutoff(), Modules::Remove, avoid());
+            assert!(plan.dirs.is_empty(), "{folder}");
+            assert!(plan.passed_homes.is_empty());
+            let data = home.join(folder.split('/').next().unwrap());
+            assert_eq!(plan.data, Some(data));
+        }
         let plan = plan_cleanup(&home.join("go"), cutoff(), Modules::Remove, avoid());
         assert!(plan.dirs.is_empty());
         // Without a home folder, only the folders set aside are left alone
@@ -4352,6 +4623,449 @@ com.apple.TimeMachine.2026-10-31-150200.local
         let mut avoid = Avoid::default();
         assert_eq!(avoid.home_at(&lstat(&real)), Some(real.as_path()));
         assert_eq!(avoid.home_at(&lstat(&theirs)), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // The build folders a plan removes, sorted
+    fn removed(plan: &Plan) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = plan.dirs.iter().map(|dir| dir.path.clone()).collect();
+        found.sort();
+        found
+    }
+
+    // A project in dir with every kind of thing the scan removes: its paths in dir, build folders
+    // first
+    fn put_project(dir: &Path) {
+        let now = SystemTime::now();
+        put(&dir.join("package.json"), 10, now);
+        put(&dir.join("node_modules/x"), 10, now);
+        put(&dir.join(".next/x"), 10, now);
+        put(&dir.join("Cargo.toml"), 10, now);
+        put(&dir.join("target/x"), 10, now);
+        put_key(&dir.join("cache"), "srs-fp-65536", 100);
+        put(&dir.join("logs/devnet/old"), 10, cutoff() - DAY);
+    }
+
+    // How many of a project's build folders, key folders and log folders a plan removes
+    fn kinds(plan: &Plan) -> (usize, usize, usize) {
+        (plan.dirs.len(), plan.keys.len(), plan.logs.len())
+    }
+
+    #[test]
+    fn among_programs_data_only_git_checkouts_are_cleaned() {
+        let root = fs::canonicalize(scratch("data-checkouts")).unwrap();
+        let home = root.join("me");
+        // The home folder is a repository of its own (dotfiles): that makes nothing in it work
+        fs::create_dir_all(home.join(".git")).unwrap();
+        // A tool installed as a checkout, and a program's own packages
+        fs::create_dir_all(home.join(".tool/.git")).unwrap();
+        put_project(&home.join(".tool"));
+        put_project(&home.join(".tool/sub"));
+        for data in [".local/share", "Library/Caches"] {
+            put_project(&home.join(data).join("program"));
+            // Checkouts: a clone, a worktree, whose .git is a file, and one below another folder
+            for (checkout, worktree) in [("work/a", false), ("work/b", true)] {
+                let checkout = home.join(data).join(checkout);
+                put_project(&checkout.join("app"));
+                let git = checkout.join(".git");
+                if worktree {
+                    put(&git, 10, SystemTime::now());
+                } else {
+                    fs::create_dir(&git).unwrap();
+                }
+            }
+        }
+        // git cannot read these: it keeps the build folders, not the logs and keys
+        let scan = |start: &str, modules: Modules| {
+            let start = home.join(start);
+            plan_cleanup(&start, cutoff(), modules, Avoid::new(Some(&home)))
+        };
+        for data in [".local/share", "Library/Caches"] {
+            let top = home.join(data.split('/').next().unwrap());
+            let work = format!("{data}/work");
+            let checkout = format!("{data}/work/a");
+            let inside = format!("{data}/work/b/app");
+            for (start, checkouts) in [
+                (top.strip_prefix(&home).unwrap().to_str().unwrap(), 2),
+                (data, 2),
+                (&work, 2),
+                (&checkout, 1),
+                (&inside, 1),
+            ] {
+                let plan = scan(start, Modules::Remove);
+                assert_eq!(plan.data.as_ref(), Some(&top), "{start}");
+                assert_eq!(plan.kept.len(), 3 * checkouts, "{start}: {:?}", plan.kept);
+                let keys_and_logs = (plan.keys.len(), plan.logs.len());
+                assert_eq!(keys_and_logs, (checkouts, checkouts), "{start}");
+                assert!(plan.logs.iter().chain(&plan.keys).all(|folder| {
+                    !folder
+                        .path
+                        .components()
+                        .any(|part| part.as_os_str() == "program")
+                }));
+                // --fast counts only the user's
+                let fast = scan(start, Modules::Keep);
+                assert_eq!(fast.kept_modules as usize, checkouts, "{start}");
+            }
+            let program = scan(&format!("{data}/program"), Modules::Remove);
+            assert_eq!(kinds(&program), (0, 0, 0));
+            assert!(program.kept.is_empty());
+        }
+        for start in [".tool", ".tool/sub"] {
+            let plan = scan(start, Modules::Remove);
+            assert_eq!(kinds(&plan), (0, 0, 0), "{start}");
+            assert!(plan.kept.is_empty(), "{start}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_home_folders_apps_and_media_are_passed_by() {
+        let root = fs::canonicalize(scratch("home-media")).unwrap();
+        let home = root.join("me");
+        for folder in ["Applications", "Pictures", "Movies", "Music", "Documents"] {
+            put_project(&home.join(folder).join("p"));
+            // Below a project folder the names say nothing
+            put_project(&home.join("Documents").join(folder));
+        }
+        let scan = |start: &Path| {
+            let avoid = Avoid::new(Some(&home));
+            plan_cleanup(start, cutoff(), Modules::Remove, avoid)
+        };
+        for start in [&home, &root] {
+            let plan = scan(start);
+            assert_eq!(kinds(&plan), (18, 6, 6));
+            let documents = home.join("Documents");
+            assert!(
+                removed(&plan)
+                    .iter()
+                    .all(|path| path.starts_with(&documents))
+            );
+            assert_eq!(plan.passed_homes, std::slice::from_ref(&home));
+        }
+        // Started there, a project among the media is one; installed programs are not
+        for folder in ["Pictures", "Movies", "Music"] {
+            let plan = scan(&home.join(folder));
+            assert_eq!(kinds(&plan), (3, 1, 1), "{folder}");
+            assert_eq!((&plan.held, &plan.data), (&None, &None));
+        }
+        let apps = home.join("Applications");
+        for start in [apps.clone(), apps.join("p")] {
+            let plan = scan(&start);
+            assert!(plan.is_empty());
+            let held = format!("installed programs are in {}", apps.display());
+            assert_eq!(plan.held, Some(held));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_folders_are_never_scanned() {
+        let root = fs::canonicalize(scratch("system")).unwrap();
+        // A Mac's folders below a root of the test's; opt and Library are shown from the Data
+        // volume there, here they are only in it
+        let left_alone = [
+            "Applications/tool",
+            "Library/tool",
+            "System/Library/tool",
+            "bin/tool",
+            "cores/tool",
+            "nix/store/tool",
+            "opt/homebrew/lib/tool",
+            "private/etc/tool",
+            "private/var/tool",
+            "private/var/root/tool",
+            "sbin/tool",
+            "usr/local/lib/tool",
+            "System/Volumes/Data/opt/tool",
+            "System/Volumes/Data/usr/local/tool",
+        ];
+        let scanned = [
+            "Users/me/proj",
+            "private/tmp/proj",
+            "private/var/folders/ab/T/proj",
+            "private/var/tmp/proj",
+            "System/Volumes/Data/Users/me/proj",
+            "System/Volumes/Data/private/var/folders/proj",
+            // Names of system folders elsewhere
+            "Users/me/opt/proj",
+        ];
+        for project in left_alone.iter().chain(&scanned) {
+            put_project(&root.join(project));
+        }
+        let scan = |start: &Path, modules: Modules| {
+            let avoid = Avoid {
+                system: guards::System::below(&root),
+                ..Avoid::default()
+            };
+            plan_cleanup(start, cutoff(), modules, avoid)
+        };
+        // From above
+        let plan = scan(&root, Modules::Remove);
+        let mut expected: Vec<PathBuf> = scanned
+            .iter()
+            .flat_map(|project| {
+                [".next", "node_modules", "target"].map(|dir| root.join(project).join(dir))
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(removed(&plan), expected);
+        assert_eq!(kinds(&plan), (21, 7, 7));
+        let mut passed = plan.passed_system.clone();
+        passed.sort();
+        let mut folders: Vec<PathBuf> = [
+            "Applications",
+            "Library",
+            "System",
+            "System/Volumes/Data/opt",
+            "System/Volumes/Data/private/var",
+            "System/Volumes/Data/usr",
+            "bin",
+            "cores",
+            "nix",
+            "opt",
+            "private/etc",
+            "private/var",
+            "sbin",
+            "usr",
+        ]
+        .iter()
+        .map(|folder| root.join(folder))
+        .collect();
+        folders.sort();
+        assert_eq!(passed, folders);
+        // Started at one or inside it, in both modes
+        for project in left_alone {
+            let first = project.split('/').next().unwrap();
+            for start in [root.join(project), root.join(project).join("node_modules")] {
+                for modules in [Modules::Remove, Modules::Keep] {
+                    let plan = scan(&start, modules);
+                    assert!(plan.is_empty(), "{project}");
+                    let held = plan.held.expect(project);
+                    assert!(
+                        held.starts_with("macOS and installed programs keep their files in "),
+                        "{held}"
+                    );
+                }
+            }
+            if !["private", "System"].contains(&first) {
+                let plan = scan(&root.join(first), Modules::Remove);
+                let held = format!(
+                    "macOS and installed programs keep their files in {}",
+                    root.join(first).display()
+                );
+                assert_eq!(plan.held, Some(held));
+            }
+        }
+        for project in scanned {
+            let plan = scan(&root.join(project), Modules::Remove);
+            assert_eq!(kinds(&plan), (3, 1, 1), "{project}");
+            assert_eq!(plan.held, None);
+        }
+        // This Mac's own: known by their device and inode, whatever path names them
+        let real = guards::System::below(Path::new("/"));
+        for (path, folder) in [
+            ("/Library/Caches", Some("/Library")),
+            ("/usr/local", Some("/usr")),
+            ("/private/var/db", Some("/private/var")),
+            (
+                "/System/Volumes/Data/Library",
+                Some("/System/Volumes/Data/Library"),
+            ),
+            (
+                "/System/Volumes/Data/usr/local",
+                Some("/System/Volumes/Data/usr"),
+            ),
+            ("/System/Volumes/Data/Users", None),
+            ("/System/Volumes/Data", None),
+            ("/private/var/folders", None),
+            ("/private/tmp", None),
+            ("/Users", None),
+            ("/", None),
+        ] {
+            assert_eq!(real.over(Path::new(path)), folder.map(Path::new), "{path}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // An Avoid whose question about programs gets lsof's lines from answers, one by one, the last
+    // again and again
+    fn avoid_asking(answers: Vec<Result<String, String>>) -> Avoid {
+        let left = RefCell::new(answers);
+        Avoid {
+            uses: guards::Uses::asking(None, move || {
+                let mut left = left.borrow_mut();
+                let lsof = if left.len() > 1 {
+                    left.remove(0)
+                } else {
+                    left[0].clone()
+                };
+                Ok((String::new(), lsof?))
+            }),
+            ..Avoid::default()
+        }
+    }
+
+    // lsof's lines for cargo building in target
+    fn cargo_in(pid: u32, target: &Path) -> String {
+        format!(
+            "p{pid}\nccargo\nf5\nn{}/debug/.cargo-lock\n",
+            target.display()
+        )
+    }
+
+    #[test]
+    fn a_build_folder_a_program_uses_is_left_alone() {
+        let root = fs::canonicalize(scratch("in-use")).unwrap();
+        let now = SystemTime::now();
+        for project in ["a", "b", "c"] {
+            put(&root.join(project).join("Cargo.toml"), 10, now);
+            put(&root.join(project).join("target/debug/x"), 5000, now);
+        }
+        let targets = ["a", "b", "c"].map(|project| root.join(project).join("target"));
+        // A file with one link in a target that stays frees nothing in one that goes
+        fs::hard_link(targets[0].join("debug/x"), targets[1].join("debug/y")).unwrap();
+        // a is in use when scanned; b's build starts by the time of the removals
+        let both = format!("{}{}", cargo_in(70, &targets[0]), cargo_in(71, &targets[1]));
+        for modules in [Modules::Remove, Modules::Keep] {
+            let avoid = avoid_asking(vec![Ok(cargo_in(70, &targets[0])), Ok(both.clone())]);
+            let plan = plan_cleanup(&root, cutoff(), modules, avoid);
+            assert_eq!(removed(&plan), targets[1..]);
+            assert_eq!(
+                plan.dirs[0].size,
+                du(&targets[1]) - du(&targets[1].join("debug/y"))
+            );
+            let kept = format!(
+                "Keep target: {}: in use by cargo (pid 70)",
+                targets[0].display()
+            );
+            assert_eq!(plan.kept, [kept]);
+            assert_eq!((plan.in_use, plan.warnings), (1, 0));
+            let outcome = execute(&plan);
+            assert_eq!((outcome.in_use, outcome.warnings), (2, 0));
+            assert_eq!(outcome.target_dirs.count, 1);
+            assert!(targets[0].exists() && targets[1].exists() && !targets[2].exists());
+            put(&targets[2].join("debug/x"), 5000, now);
+        }
+        // Nobody can tell: nothing goes, with one warning
+        let failed = || Err("lsof not found".to_string());
+        let plan = plan_cleanup(
+            &root,
+            cutoff(),
+            Modules::Remove,
+            avoid_asking(vec![failed()]),
+        );
+        assert!(plan.dirs.is_empty());
+        assert_eq!((plan.kept.len(), plan.in_use, plan.warnings), (3, 0, 1));
+        assert!(plan.kept[0].ends_with(": cannot tell which programs use it"));
+        // Only by the time of the removals
+        let answers = vec![Ok(String::new()), failed()];
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid_asking(answers));
+        assert_eq!(plan.dirs.len(), 3);
+        let outcome = execute(&plan);
+        assert_eq!((outcome.in_use, outcome.warnings), (0, 1));
+        assert_eq!(outcome.target_dirs.count, 0);
+        assert!(targets.iter().all(|target| target.join("debug/x").exists()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_build_folder_with_files_git_tracks_is_left_alone() {
+        let root = fs::canonicalize(scratch("in-git")).unwrap();
+        let now = SystemTime::now();
+        for project in ["vendored", "plain"] {
+            put_project(&root.join(project));
+        }
+        put(&root.join("vendored/node_modules/patched/x"), 10, now);
+        guards::tests::put_repository(&root, &["vendored/node_modules/patched/x"]);
+        let plan = scan(&root);
+        let modules = root.join("vendored/node_modules");
+        assert_eq!(kinds(&plan), (5, 2, 2));
+        assert!(!removed(&plan).contains(&modules));
+        let kept = format!(
+            "Keep node_modules: {}: git tracks 1 file in it",
+            modules.display()
+        );
+        assert_eq!(plan.kept, [kept]);
+        assert_eq!((plan.in_use, plan.warnings), (0, 0));
+        execute(&plan);
+        assert!(modules.join("patched/x").exists() && modules.join("x").exists());
+        assert!(!root.join("vendored/target").exists());
+        assert!(!root.join("plain/node_modules").exists());
+        // git cannot read the repository: the folders stay, each with a warning
+        put_project(&root.join("plain"));
+        fs::remove_file(root.join(".git/HEAD")).unwrap();
+        let plan = scan(&root.join("plain"));
+        assert_eq!(kinds(&plan), (0, 1, 1));
+        assert_eq!((plan.kept.len(), plan.warnings), (3, 3));
+        assert!(plan.kept[0].ends_with(": cannot tell whether git tracks files in it"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_targets_solana_keypairs_stay() {
+        let root = scratch("solana");
+        let now = SystemTime::now();
+        let target = root.join("program/target");
+        let keypair = target.join("deploy/program-keypair.json");
+        let fill = || {
+            put(&root.join("program/Cargo.toml"), 10, now);
+            put(&target.join("debug/deps/x"), 9000, now);
+            put(&target.join("CACHEDIR.TAG"), 10, now);
+            put(&target.join("deploy/program.so"), 9000, now);
+        };
+        let outside = root.join("outside");
+        put(&outside.join("f"), 10, now);
+        for modules in [Modules::Remove, Modules::Keep] {
+            fill();
+            put(&keypair, 200, now);
+            link(&outside, &target.join("link"));
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            let staying = [&target, &target.join("deploy"), &keypair]
+                .map(|path| fs::symlink_metadata(path).unwrap().blocks() * 512);
+            assert_eq!(plan.dirs.len(), 1);
+            assert_eq!(plan.dirs[0].size, du(&target) - staying.iter().sum::<u64>());
+            let kept = format!(
+                "Keep 1 Solana program keypair(s) in {}: no build makes the same one again",
+                target.join("deploy").display()
+            );
+            assert_eq!(plan.kept, std::slice::from_ref(&kept));
+            let outcome = execute(&plan);
+            assert_eq!(counts(&outcome.target_dirs), (1, plan.dirs[0].size));
+            assert!(outcome.failures.is_empty());
+            assert_eq!(listing(&target), [target.join("deploy"), keypair.clone()]);
+            assert!(outside.join("f").exists());
+            // Nothing else is left: nothing to plan, still said
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert!(plan.is_empty());
+            assert_eq!(plan.kept, [kept]);
+        }
+        // A keypair a build made since the scan
+        fs::remove_file(&keypair).unwrap();
+        fill();
+        let plan = scan(&root);
+        assert!(plan.kept.is_empty());
+        put(&keypair, 200, now);
+        let outcome = execute(&plan);
+        assert_eq!(outcome.target_dirs.count, 1);
+        assert_eq!(listing(&target), [target.join("deploy"), keypair.clone()]);
+
+        // What cannot be removed is a failure, and the rest goes
+        fill();
+        let stuck = target.join("debug/deps");
+        chmod(&stuck, 0o555);
+        let plan = scan(&root);
+        let outcome = execute(&plan);
+        chmod(&stuck, 0o755);
+        if stuck.join("x").exists() {
+            assert_eq!(outcome.failures.len(), 1);
+            assert_eq!(outcome.target_dirs.count, 0);
+            let left = du(&target.join("debug"));
+            assert_eq!(outcome.target_dirs.bytes, plan.dirs[0].size - left);
+            assert!(!target.join("deploy/program.so").exists());
+        }
+        assert!(keypair.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4482,6 +5196,9 @@ com.apple.TimeMachine.2026-10-31-150200.local
         assert!(USAGE.contains("in a home folder (HOME, or the one the user\ndatabase gives"));
         assert!(USAGE.contains("it skips Library and the hidden folders"));
         assert!(USAGE.contains("skips .git directories, app bundles"));
-        assert!(USAGE.contains("not for a detached container"));
+        assert!(USAGE.contains("not for a\ndetached container"));
+        assert!(USAGE.contains("it cleans only the git checkouts below it"));
+        assert!(USAGE.contains("One stays while a program uses it"));
+        assert!(USAGE.contains("target's deploy/*-keypair.json files"));
     }
 }

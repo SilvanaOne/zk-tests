@@ -1,8 +1,9 @@
 # mclean: previews, confirms and removes node_modules (not with --fast), .next and target build output, every file
 # older than 30 days in logs/devnet, logs/testnet and logs/mainnet and the prover keys o1js cached in projects below the
-# current directory, then the home caches programs download or rebuild (each skipped while a program uses it), prunes
-# Docker, then on macOS thins local Time Machine snapshots (counting Docker's space) and waits for Docker to return the
-# space.
+# current directory, then the home caches programs download or rebuild, prunes Docker, then on macOS thins local Time
+# Machine snapshots (counting Docker's space) and waits for Docker to return the space.
+# It leaves alone what a program uses, build folders with files git tracks, Solana program keypairs, the folders of
+# macOS and installed programs, and in ~/Library and the home folder's hidden folders all but git checkouts.
 # `mclean info` reports, read-only, what fills the Mac's disk and what else could be freed by hand.
 # Style: ai-env/Makefile (`make help` lists targets from `## comments`); GNU make 3.81 (macOS /usr/bin/make) and 4.x.
 .PHONY: help build test fmt clippy check install
@@ -27,7 +28,7 @@ help: ## Show this help
 build: ## Debug build (target/debug/mclean)
 	$(CARGO) build
 
-test: ## Unit and CLI tests (scratch trees and homes under the system temp dir; only fake docker, tmutil, df, ps and uv, or canned output)
+test: ## Unit and CLI tests (scratch trees and homes under the system temp dir; only fake docker, tmutil, df and uv, or canned output; ps, lsof and git also run for real, on the tests' own processes and repositories)
 	$(CARGO) test
 
 fmt: ## rustfmt check (`cargo fmt` applies it)

@@ -22,6 +22,7 @@ const LIST: &str = "tmutil listlocalsnapshots /";
 const THIN: &str = "tmutil thinlocalsnapshots / 99999999999 4";
 const DF: &str = "df -kP .";
 const PS: &str = "ps -axww -o pid=,ppid=,args=";
+const LSOF: &str = "lsof -w -n -P -F pcfn";
 const PROMPT: &[u8] = b"Proceed? [y/N] ";
 
 // Each fake logs its arguments first; these bodies use shell builtins only, because PATH holds
@@ -69,6 +70,32 @@ if [ -n "$FAKE_PS_FAILS_FROM" ] && [ "$calls" -ge "$FAKE_PS_FAILS_FROM" ]; then
   echo "ps failed" >&2; exit 1
 fi
 printf '%s\n' "    1     0 /sbin/launchd" "$FAKE_PS"
+"#;
+// The FAKE_LSOF lines, or a failure from call FAKE_LSOF_FAILS_FROM on; once $scratch/lsof-now
+// exists, what it holds
+const FAKE_LSOF: &str = r#"
+calls=0
+[ -e "$scratch/lsof-calls" ] && read -r calls < "$scratch/lsof-calls"
+calls=$((calls + 1))
+echo "$calls" > "$scratch/lsof-calls"
+if [ -n "$FAKE_LSOF_FAILS_FROM" ] && [ "$calls" -ge "$FAKE_LSOF_FAILS_FROM" ]; then
+  echo "lsof failed" >&2; exit 1
+fi
+if [ -e "$scratch/lsof-now" ]; then
+  while read -r line; do echo "$line"; done < "$scratch/lsof-now"
+else
+  printf '%s\n' "$FAKE_LSOF"
+fi
+"#;
+// FAKE_TRACKED, a file git tracks in the build folder named last; or a failure
+const FAKE_GIT: &str = r#"
+[ -n "$FAKE_GIT_FAILS" ] && { echo "fatal: not a git repository" >&2; exit 128; }
+case "$*" in
+  "-c core.fsmonitor=false ls-files -z -- "*)
+    [ "${*: -1}/x" = "$FAKE_TRACKED" ] && printf '%s\0' "$FAKE_TRACKED" ;;
+  *) echo "unexpected git arguments: $*" >&2; exit 9 ;;
+esac
+exit 0
 "#;
 // uv's prune of the cache in the home folder, run there
 const FAKE_UV: &str = r#"
@@ -118,6 +145,8 @@ impl Scratch {
         scratch.fake("tmutil", FAKE_TMUTIL);
         scratch.fake("df", FAKE_DF);
         scratch.fake("ps", FAKE_PS);
+        scratch.fake("lsof", FAKE_LSOF);
+        scratch.fake("git", FAKE_GIT);
         scratch
     }
 
@@ -173,11 +202,26 @@ impl Scratch {
         command
     }
 
-    fn calls(&self) -> Vec<String> {
+    // Every call in order
+    fn all_calls(&self) -> Vec<String> {
         match fs::read_to_string(self.log()) {
             Ok(calls) => calls.lines().map(String::from).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    // The calls but the questions about build folders, ps and right after it lsof: how many there
+    // are depends on how long the removals take
+    fn calls(&self) -> Vec<String> {
+        let mut calls: Vec<String> = Vec::new();
+        for call in self.all_calls() {
+            if call != LSOF {
+                calls.push(call);
+            } else if calls.last().is_some_and(|last| last == PS) {
+                calls.pop();
+            }
+        }
+        calls
     }
 
     // Every path in tree/, outside/ and home/, links not followed
@@ -1384,6 +1428,228 @@ fn a_swap_at_the_prompt_is_skipped() {
     assert_has(&rest, "Cleanup completed with warnings");
 }
 
+// lsof's lines for cargo building in target
+fn cargo_in(target: &Path) -> String {
+    let target = fs::canonicalize(target).unwrap();
+    let lock = target.join("debug/.cargo-build-lock");
+    format!("p70\nccargo\nfcwd\nn/\nf5\nn{}", lock.display())
+}
+
+#[test]
+fn a_target_in_use_stays_in_both_modes() {
+    for (mode, args) in [("plain", &["-y"][..]), ("fast", &["-y", "--fast"])] {
+        let scratch = Scratch::new(&format!("in-use-{mode}"));
+        scratch.project_tree();
+        let target = scratch.tree("rs/target");
+        let output = scratch
+            .mclean()
+            .args(args)
+            .env("FAKE_LSOF", cargo_in(&target))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(scratch.tree("rs/target/debug/app").exists());
+        assert!(!scratch.tree("js/.next").exists());
+        assert_eq!(scratch.tree("js/node_modules").exists(), mode == "fast");
+        let stdout = text(&output.stdout);
+        let kept = format!(
+            "Keep target: {}: in use by cargo (pid 70)\n",
+            target.display()
+        );
+        for line in [
+            kept.as_str(),
+            "Rust target directories removed: 0 (0 B)\n",
+            "Left alone because a program used them: 1\n",
+            "Cleanup completed successfully!",
+        ] {
+            assert_has(&stdout, line);
+        }
+        // It is not sized, and the plan says it before the total
+        assert_lacks(&text(&output.stderr), "Sizing target");
+        assert!(stdout.find(&kept).unwrap() < stdout.find("\nTo remove: ").unwrap());
+        // ps and lsof for the preview, and both again for the removals
+        let calls = scratch.all_calls();
+        assert_eq!(calls[..2], [PS, LSOF]);
+        let removals = calls.iter().skip(2).position(|call| call == LSOF).unwrap() + 2;
+        assert_eq!(calls[removals - 1], PS);
+        assert!(calls.iter().position(|call| call == DF).unwrap() < removals);
+    }
+}
+
+#[test]
+fn a_build_started_at_the_prompt_keeps_its_target() {
+    let scratch = Scratch::new("in-use-later");
+    scratch.project_tree();
+    let target = scratch.tree("rs/target");
+    let mut child = scratch
+        .mclean()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    while !seen.ends_with(PROMPT) {
+        let mut buffer = [0; 4096];
+        let read = stdout.read(&mut buffer).unwrap();
+        assert!(read > 0, "no prompt in:\n{}", text(&seen));
+        seen.extend_from_slice(&buffer[..read]);
+    }
+    assert_has(
+        &text(&seen),
+        &format!("Remove target: {}", target.display()),
+    );
+    fs::write(scratch.root.join("lsof-now"), cargo_in(&target) + "\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(scratch.tree("rs/target/debug/app").exists());
+    assert!(!scratch.tree("js/node_modules").exists());
+    let kept = format!(
+        "Keep target: {}: in use by cargo (pid 70)\n",
+        target.display()
+    );
+    assert_has(&rest, &kept);
+    assert_lacks(&rest, "Removing target");
+    assert_has(&rest, "Left alone because a program used them: 1\n");
+}
+
+#[test]
+fn without_ps_or_lsof_no_build_folder_goes() {
+    // From the first question on, or only by the time of the removals
+    for (name, from) in [("LSOF", "1"), ("LSOF", "2"), ("PS", "1"), ("PS", "2")] {
+        let scratch = Scratch::new(&format!("untold-{name}-{from}"));
+        scratch.project_tree();
+        let output = scratch
+            .mclean()
+            .arg("-y")
+            .env(format!("FAKE_{name}_FAILS_FROM"), from)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        for path in BUILD_DIRS {
+            assert!(scratch.tree(path).exists(), "{path} was removed");
+        }
+        // The rest goes as ever
+        for path in OLD_LOGS.iter().chain(O1JS_KEYS) {
+            assert!(!scratch.tree(path).exists(), "{path} is still there");
+        }
+        let stdout = text(&output.stdout);
+        let kept = format!(
+            "Keep target: {}: cannot tell which programs use it\n",
+            scratch.tree("rs/target").display()
+        );
+        assert_has(&stdout, &kept);
+        assert_has(&stdout, "Warnings: 1 (see above)\n");
+        let stderr = text(&output.stderr);
+        let warning = "Warning: build folders left alone: cannot tell which programs use them: ";
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    }
+}
+
+#[test]
+fn what_no_build_brings_back_stays() {
+    let scratch = Scratch::new("kept-in-git");
+    scratch.project_tree();
+    fs::create_dir(scratch.tree(".git")).unwrap();
+    put(&scratch.tree("rs/target/deploy/app-keypair.json"));
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_TRACKED", "node_modules/x")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(scratch.tree("js/node_modules/a/index.js").exists());
+    assert!(scratch.tree("rs/target/deploy/app-keypair.json").exists());
+    assert!(!scratch.tree("rs/target/debug").exists());
+    assert!(!scratch.tree("js/.next").exists());
+    let stdout = text(&output.stdout);
+    for line in [
+        format!(
+            "Keep node_modules: {}: git tracks 1 file in it\n",
+            scratch.tree("js/node_modules").display()
+        ),
+        format!(
+            "Keep 1 Solana program keypair(s) in {}: no build makes the same one again\n",
+            scratch.tree("rs/target/deploy").display()
+        ),
+        "Rust target directories removed: 1 (".to_string(),
+    ] {
+        assert_has(&stdout, &line);
+    }
+    assert_lacks(&stdout, "Left alone because a program used them");
+    // git fails: the build folders stay
+    let scratch = Scratch::new("git-fails");
+    scratch.project_tree();
+    fs::create_dir(scratch.tree(".git")).unwrap();
+    let output = scratch
+        .mclean()
+        .arg("-y")
+        .env("FAKE_GIT_FAILS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    for path in BUILD_DIRS {
+        assert!(scratch.tree(path).exists(), "{path} was removed");
+    }
+    assert_has(&text(&output.stdout), "Warnings: 3 (see above)\n");
+}
+
+#[test]
+fn started_among_programs_data_only_checkouts_are_cleaned() {
+    let scratch = Scratch::new("data-start");
+    for dir in [".local/share/tool", ".local/share/work/clone"] {
+        put(&scratch.home(&format!("{dir}/Cargo.toml")));
+        put(&scratch.home(&format!("{dir}/target/x")));
+    }
+    fs::create_dir(scratch.home(".local/share/work/clone/.git")).unwrap();
+    for (start, args) in [(".local", &["-n"][..]), (".local/share", &["-y", "--fast"])] {
+        let output = scratch
+            .mclean_at_home()
+            .current_dir(scratch.home(start))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = text(&output.stdout);
+        let place = format!(
+            "Not scanned: anything but git checkouts in {}, where programs keep their data\n",
+            scratch.home(".local").display()
+        );
+        assert_has(&stdout, &place);
+        let target = scratch.home(".local/share/work/clone/target");
+        assert_has(&stdout, &format!("Remove target: {}", target.display()));
+        assert_lacks(&stdout, "share/tool");
+    }
+    assert!(!scratch.home(".local/share/work/clone/target").exists());
+    assert!(scratch.home(".local/share/tool/target/x").exists());
+}
+
+// The real folder, in a dry run: the rule is all that keeps the walk out
+#[cfg(target_os = "macos")]
+#[test]
+fn a_run_from_a_system_folder_scans_nothing() {
+    let scratch = Scratch::new("system-start");
+    for (start, folder) in [("/Library/Fonts", "/Library"), ("/usr/share", "/usr")] {
+        let output = scratch
+            .mclean()
+            .arg("-n")
+            .current_dir(start)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = text(&output.stdout);
+        let held =
+            format!("Not scanned: macOS and installed programs keep their files in {folder}\n");
+        assert_has(&stdout, &held);
+        assert_has(&stdout, "To remove: 0 directories (0 B), ");
+        assert_lacks(&stdout, "Keep ");
+    }
+}
+
 // The info tests stop before HOME is read: a whole run walks the real /Applications and
 // /opt/homebrew, and a parsing mistake must never walk the home folder during make check. The unit
 // tests in src/info.rs run all of it on scratch trees.
@@ -1566,7 +1832,7 @@ fn the_scan_leaves_the_home_caches_and_programs_data_alone() {
     let project = home.join("proj/node_modules").display().to_string();
     assert_eq!(planned(&stdout), [project]);
     let skipped = format!(
-        "Not scanned: {0}/Library and the hidden folders in {0}, where programs keep their data\n",
+        "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data\n",
         home.display()
     );
     assert_has(&stdout, &skipped);

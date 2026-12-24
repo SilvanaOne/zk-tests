@@ -16,7 +16,7 @@ use std::path::Component;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // Run by bare name, as docker, tmutil and df are: each process's pid, its parent's and its arguments
-pub(crate) const PS_ARGS: [&str; 3] = ["-axww", "-o", "pid=,ppid=,args="];
+const PS_ARGS: [&str; 3] = ["-axww", "-o", "pid=,ppid=,args="];
 // A folder being deleted is renamed to this, mclean's pid and a count, in the folder it was in
 pub(crate) const ASIDE: &str = ".mclean-removing-";
 // npm commands that run a package's script: npm only waits for it
@@ -348,6 +348,14 @@ thread_local! {
 
 // ----- Processes -----
 
+// What ps prints. Without a UTF-8 locale, as in cron, it writes a path such as ~/Проект in escapes
+// that match no path.
+pub(crate) fn list_processes() -> Result<String, String> {
+    let mut ps = Command::new("ps");
+    ps.env("LC_ALL", "en_US.UTF-8");
+    run_command(ps, "ps", &PS_ARGS, PROBE_LIMIT)
+}
+
 // A process as ps showed it
 #[derive(Debug)]
 pub(crate) struct Proc {
@@ -360,6 +368,13 @@ pub(crate) struct Proc {
     // What it runs, as the programs lists name it: its executable's name, or the script's an
     // interpreter runs; "npm" only for an npm command that may use the cache
     pub(crate) program: String,
+}
+
+impl Proc {
+    // Whether it names folder or a path in it, or runs a container that may mount it
+    pub(crate) fn reaches(&self, folder: &Path) -> bool {
+        names_path(&self.args, folder) || mounts(self, folder)
+    }
 }
 
 // ps's output with each path written below HOME as given rewritten below the home folder's real
@@ -496,6 +511,10 @@ fn command(args: &str) -> (&str, Option<&str>) {
         (first, 1)
     };
     let mut name = base(word);
+    if name.is_empty() {
+        // sh -c 'X=/a/ make': no name after the last slash
+        name = executable;
+    }
     for extension in SCRIPT_EXTENSIONS {
         if let Some(stem) = name.strip_suffix(extension) {
             name = stem;
@@ -661,16 +680,15 @@ fn app_contents(args: &str, mark: &str) -> bool {
     })
 }
 
-// Whether a process runs containers and names the home folder or a folder above it, / aside: it
-// may mount it
-fn mounts_home(proc: &Proc, home: &Path) -> bool {
+// Whether a process runs containers and names this folder or one above it, / aside: it may mount it
+fn mounts(proc: &Proc, folder: &Path) -> bool {
     CONTAINERS
         .iter()
         .any(|pattern| program_matches(pattern, &proc.program))
-        && home
+        && folder
             .ancestors()
-            .filter(|folder| folder.parent().is_some())
-            .any(|folder| names_exactly(&proc.args, folder))
+            .filter(|above| above.parent().is_some())
+            .any(|above| names_exactly(&proc.args, above))
 }
 
 // The processes that use a cache as a whole: running one of its programs, with one of its marks in
@@ -692,7 +710,7 @@ fn whole_users<'a>(cache: &Cache, root: &Path, home: &Path, procs: &'a [Proc]) -
                 || (by_path
                     && (names_path(&proc.args, root)
                         || names_holder(&proc.args, root, home)
-                        || mounts_home(proc, home)))
+                        || mounts(proc, home)))
         })
         .collect()
 }
@@ -705,7 +723,7 @@ fn item_users<'a>(path: &Path, home: &Path, procs: &'a [Proc]) -> Vec<&'a Proc> 
         .filter(|proc| {
             names_path(&proc.args, path)
                 || names_holder(&proc.args, path, home)
-                || mounts_home(proc, home)
+                || mounts(proc, home)
         })
         .collect()
 }
@@ -731,15 +749,21 @@ fn by_item(shape: Shape) -> bool {
 }
 
 fn in_use(users: &[&Proc]) -> String {
+    let users: Vec<(&str, u32)> = users
+        .iter()
+        .map(|user| (user.program.as_str(), user.pid))
+        .collect();
+    in_use_by(&users)
+}
+
+// The same, from each user's name and pid
+pub(crate) fn in_use_by(users: &[(&str, u32)]) -> String {
     match users {
         [] => "in use".to_string(),
-        [user] => format!("in use by {} (pid {})", user.program, user.pid),
-        [user, rest @ ..] => format!(
-            "in use by {} (pid {} and {} more)",
-            user.program,
-            user.pid,
-            rest.len()
-        ),
+        [(name, pid)] => format!("in use by {name} (pid {pid})"),
+        [(name, pid), rest @ ..] => {
+            format!("in use by {name} (pid {pid} and {} more)", rest.len())
+        }
     }
 }
 
