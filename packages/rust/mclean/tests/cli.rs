@@ -92,7 +92,12 @@ const FAKE_GIT: &str = r#"
 [ -n "$FAKE_GIT_FAILS" ] && { echo "fatal: not a git repository" >&2; exit 128; }
 case "$*" in
   "-c core.fsmonitor=false ls-files -z -- "*)
-    [ "${*: -1}/x" = "$FAKE_TRACKED" ] && printf '%s\0' "$FAKE_TRACKED" ;;
+    name="${*: -1}"
+    case "$name" in
+      ":(literal,icase)"*) ;;
+      *) echo "not a literal name: $name" >&2; exit 9 ;;
+    esac
+    [ "${name#*)}/x" = "$FAKE_TRACKED" ] && printf '%s\0' "$FAKE_TRACKED" ;;
   *) echo "unexpected git arguments: $*" >&2; exit 9 ;;
 esac
 exit 0
@@ -1558,7 +1563,7 @@ fn what_no_build_brings_back_stays() {
     let output = scratch
         .mclean()
         .arg("-y")
-        .env("FAKE_TRACKED", "node_modules/x")
+        .env("FAKE_TRACKED", "js/node_modules/x")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
@@ -1626,6 +1631,192 @@ fn started_among_programs_data_only_checkouts_are_cleaned() {
     }
     assert!(!scratch.home(".local/share/work/clone/target").exists());
     assert!(scratch.home(".local/share/tool/target/x").exists());
+}
+
+// A folder as Cargo makes one for a build
+fn put_cargo(dir: &Path) {
+    put(&dir.join(".rustc_info.json"));
+    put(&dir.join("debug/.cargo-lock"));
+    put(&dir.join("debug/deps/x"));
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+    fs::write(dir.join("CACHEDIR.TAG"), tag).unwrap();
+}
+
+// The build folders a preview says it removes, sorted: "Remove target: <path> (<size>)"
+fn planned_dirs(stdout: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Remove "))
+        .filter_map(|line| line.split_once(": ").map(|(_, dir)| dir))
+        .filter(|dir| dir.starts_with('/'))
+        .filter_map(|dir| dir.rsplit_once(" (").map(|(path, _)| PathBuf::from(path)))
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+// Projects in the home folder and where coding agents work, and what those keep there. The Rust
+// build folders of the agents' places, and all that goes with it or stays.
+fn agents_home(scratch: &Scratch) -> Vec<PathBuf> {
+    let home = |path: &str| scratch.home(path);
+    let work = [
+        ".claude/worktrees/one",
+        ".claude-worktrees/one",
+        ".codex/worktrees/one",
+        ".cursor/worktrees/one",
+        ".gemini/antigravity/brain/one/scratch",
+        ".gemini/antigravity/worktrees/one",
+    ];
+    let theirs = [".claude/plugins/tool", ".gemini/extensions/tool", ".tool"];
+    for dir in work.iter().chain(&theirs).chain(&["w/app"]) {
+        let dir = home(dir);
+        for file in [
+            "Cargo.toml",
+            "target/debug/x",
+            "package.json",
+            "node_modules/a/x",
+            ".next/x",
+            "src/main.rs",
+        ] {
+            put(&dir.join(file));
+        }
+        put_old(&dir.join("logs/devnet/old"));
+        put_cargo(&dir.join("out dir"));
+    }
+    put_cargo(&home("w/shared"));
+    put(&home("w/shared/notes/x"));
+    let mut rust: Vec<PathBuf> = work
+        .iter()
+        .flat_map(|dir| ["out dir", "target"].map(|name| home(dir).join(name)))
+        .collect();
+    rust.sort();
+    rust
+}
+
+#[test]
+fn where_coding_agents_work_only_rust_build_folders_go() {
+    let scratch = Scratch::new("agents");
+    let rust = agents_home(&scratch);
+    let home = scratch.home("");
+    let gemini: Vec<PathBuf> = rust
+        .iter()
+        .filter(|dir| dir.starts_with(scratch.home(".gemini")))
+        .cloned()
+        .collect();
+    let of = |name: &str| scratch.home("w/app").join(name);
+    let project = |fast: bool| {
+        let mut dirs = vec![of(".next"), of("out dir"), of("target")];
+        if !fast {
+            dirs.push(of("node_modules"));
+        }
+        dirs.push(of("logs/devnet/old"));
+        dirs
+    };
+    let all = |fast: bool| [rust.clone(), project(fast)].concat();
+    let holding = format!(
+        "Keep target: {}: it also holds notes\n",
+        scratch.home("w/shared").display()
+    );
+    let not_scanned = format!(
+        "Not scanned: anything but the worktrees and scratch folders in {}, where a coding agent keeps its programs and data; only Rust build folders are cleaned there\n",
+        scratch.home(".gemini").display()
+    );
+    let nothing = format!(
+        "Not scanned: a coding agent keeps its programs and data in {}, and only its worktrees and scratch folders are cleaned\n",
+        scratch.home(".claude").display()
+    );
+    for (start, going, said) in [
+        ("", [all(false), all(true)], &holding),
+        (".gemini", [gemini.clone(), gemini], &not_scanned),
+        (".claude/plugins", [vec![], vec![]], &nothing),
+    ] {
+        for (going, args) in going.iter().zip([&["-n"][..], &["-n", "--fast"]]) {
+            agents_home(&scratch);
+            let before = scratch.listing();
+            let run = |args: &[&str]| {
+                let mut run = scratch.mclean_at_home();
+                let output = run.current_dir(home.join(start)).args(args).output();
+                let output = output.unwrap();
+                assert_eq!(output.status.code(), Some(0), "{start} {args:?}");
+                text(&output.stdout)
+            };
+            // The preview names them all and touches nothing
+            let stdout = run(args);
+            assert_has(&stdout, said);
+            let mut dirs: Vec<PathBuf> = going.clone();
+            dirs.retain(|path| !path.ends_with("old"));
+            dirs.sort();
+            assert_eq!(planned_dirs(&stdout), dirs, "{start} {args:?}");
+            assert_eq!(scratch.listing(), before, "{start} {args:?}");
+            // A confirmed run removes those, whole, and nothing else
+            let stdout = run(&[&["-y"], &args[1..]].concat());
+            assert_lacks(&stdout, "Skipped");
+            let left: Vec<PathBuf> = before
+                .iter()
+                .filter(|path| !going.iter().any(|gone| path.starts_with(gone)))
+                .cloned()
+                .collect();
+            assert_eq!(scratch.listing(), left, "{start} {args:?}");
+        }
+    }
+}
+
+// The real git, on an index of the test's. A variable says how to read names or names another
+// repository, as a hook of that one gets them; and git's messages are read in English.
+#[test]
+fn files_git_tracks_are_found_whatever_its_variables_say() {
+    let scratch = Scratch::new("pathspecs");
+    let git = |args: &[&str]| {
+        let mut git = Command::new("/usr/bin/git");
+        git.current_dir(scratch.tree("")).args(args);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        assert!(git.status().unwrap().success(), "{args:?}");
+    };
+    put_cargo(&scratch.tree("w/out"));
+    git(&["init", "--quiet"]);
+    git(&["add", "w/out/debug/deps/x"]);
+    let real = "[ \"$LC_ALL\" = C ] || exit 1; exec /usr/bin/git \"$@\"";
+    scratch.fake("git", real);
+    let other = scratch.outside("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&["init", "--quiet", other.to_str().unwrap()]);
+    let kept = format!(
+        "Keep target: {}: git tracks 1 file in it\n",
+        scratch.tree("w/out").display()
+    );
+    for (variable, value) in [
+        ("GIT_LITERAL_PATHSPECS", PathBuf::from("1")),
+        ("GIT_DIR", other.join(".git")),
+        ("GIT_INDEX_FILE", other.join(".git/index")),
+        ("GIT_WORK_TREE", scratch.root.clone()),
+    ] {
+        let mut run = scratch.mclean();
+        run.arg("-n").env("HOME", scratch.home(""));
+        let output = run.env(variable, value).output();
+        assert_has(&text(&output.unwrap().stdout), &kept);
+    }
+}
+
+#[test]
+fn a_build_folder_cargo_made_stays_while_a_program_uses_it() {
+    for args in [&["-y"][..], &["-y", "--fast"]] {
+        let scratch = Scratch::new("told-in-use");
+        let (busy, idle) = (scratch.tree("w/busy"), scratch.tree("w/idle"));
+        put_cargo(&busy);
+        put_cargo(&idle);
+        let output = scratch
+            .mclean()
+            .args(args)
+            .env("FAKE_LSOF", cargo_in(&busy))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = text(&output.stdout);
+        let kept = format!("Keep target: {}: in use by cargo (pid ", busy.display());
+        assert_has(&stdout, &kept);
+        assert_has(&stdout, "Rust target directories removed: 1 (");
+        assert!(busy.join("debug/deps/x").exists() && !idle.exists());
+    }
 }
 
 // The real folder, in a dry run: the rule is all that keeps the walk out
@@ -1832,7 +2023,7 @@ fn the_scan_leaves_the_home_caches_and_programs_data_alone() {
     let project = home.join("proj/node_modules").display().to_string();
     assert_eq!(planned(&stdout), [project]);
     let skipped = format!(
-        "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data\n",
+        "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data, but for the worktrees and scratch folders of coding agents, where only Rust build folders are cleaned\n",
         home.display()
     );
     assert_has(&stdout, &skipped);

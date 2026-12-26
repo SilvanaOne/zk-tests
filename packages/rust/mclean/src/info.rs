@@ -1,8 +1,13 @@
 // mclean info: what fills this Mac's disk and what else could be freed by hand. Read-only: it lists
-// folders, reads their entries' metadata and runs read-only commands. It never opens a file, never
-// follows a link, never leaves a volume, and leaves the folders macOS guards alone unless asked.
+// folders, reads their entries' metadata and runs read-only commands. It opens no file but the
+// cache tags (CACHEDIR.TAG) of a folder a build ran in and of the build folders in it, never follows
+// a link, never leaves a volume, and leaves the folders macOS guards alone unless asked.
 
 use super::*;
+
+#[cfg(test)]
+use super::guards::SF_DATALESS;
+use super::guards::{is_dataless, is_photos_library};
 
 use super::caches::{
     ASIDE, CACHES, Cache, LEFTOVER, Shape, aside_folders, generation, glob, holds_links, is_aside,
@@ -32,9 +37,7 @@ const PER_USER_FOLDERS: &str = "/private/var/folders";
 // Most folders above the current directory: a bound, never reached
 const DEEPEST: usize = 256;
 
-// st_flags: a placeholder for a file or folder kept in the cloud (only the kernel sets it)
-const SF_DATALESS: u32 = 0x4000_0000;
-// A folder macOS keeps from every app, Full Disk Access or not
+// st_flags: a folder macOS keeps from every app, Full Disk Access or not
 const UF_DATAVAULT: u32 = 0x80;
 // System Integrity Protection
 const SF_RESTRICTED: u32 = 0x8_0000;
@@ -108,7 +111,6 @@ const SUPPORT_CLOSED: [&str; 7] = [
 // Real folders (not links) in ~ whose names start so belong to the older Dropbox, Google Drive and
 // OneDrive apps
 const HOME_CLOUD: [&str; 3] = ["Dropbox", "Google Drive", "OneDrive"];
-const PHOTOS_LIBRARY: &[u8] = b".photoslibrary";
 
 const CLOUD_HINT: &str = "make folders online-only in Finder; online-only files use no space";
 const ICLOUD_HINT: &str = "iCloud Drive; online-only files use no space";
@@ -381,20 +383,9 @@ fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
         .collect()
 }
 
-// A placeholder for a folder kept in the cloud: listing it would download it
-fn is_dataless(flags: u32) -> bool {
-    flags & SF_DATALESS != 0
-}
-
 // What listing a cloud-only folder gives when downloads are off: EDEADLK
 fn is_cloud_error(e: &io::Error) -> bool {
     e.kind() == ErrorKind::Deadlock
-}
-
-fn is_photos_library(name: &OsStr) -> bool {
-    let name = name.as_bytes();
-    name.len() >= PHOTOS_LIBRARY.len()
-        && name[name.len() - PHOTOS_LIBRARY.len()..].eq_ignore_ascii_case(PHOTOS_LIBRARY)
 }
 
 // ----- The catalog: what could be freed by hand, and how -----
@@ -1227,8 +1218,10 @@ struct Start {
     // Files with more than one link met before the walk, in ~ or as roots: node, folder, the file
     linked: Vec<(usize, PathBuf, Sighting)>,
     protected: HashSet<(u64, u64)>,
-    // The home caches, by device and inode
+    // The home caches, and the folders where coding agents work, by device and inode: where in
+    // these Cargo's own files tell build output
     caches: HashSet<(u64, u64)>,
+    work: HashMap<(u64, u64), Builds>,
     unopened: Vec<Unopened>,
     cloud: Vec<PathBuf>,
 }
@@ -1252,6 +1245,11 @@ fn manifests(entries: &[Entry]) -> (bool, bool) {
     (has_file("package.json"), has_file("Cargo.toml"))
 }
 
+// Whether a build ran in the folder of a listing
+fn ran_in(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| entry.name == guards::RUSTC_INFO)
+}
+
 // The build output a folder of this name is, next to those manifests, as mclean's scan finds it
 fn build_kind(name: &OsStr, (js, rs): (bool, bool)) -> Option<Kind> {
     match name.to_str() {
@@ -1273,10 +1271,15 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
     let mut beside: HashMap<PathBuf, Kind> = HashMap::new();
     // The folders among them with a package.json
     let mut packages: HashSet<PathBuf> = HashSet::new();
+    // And those a build ran in
+    let mut built: HashSet<PathBuf> = HashSet::new();
     let mut note_builds = |dir: &Path, entries: &[Entry]| {
         let found = manifests(entries);
         if found.0 {
             packages.insert(dir.to_path_buf());
+        }
+        if dir != home && ran_in(entries) {
+            built.insert(dir.to_path_buf());
         }
         for entry in entries {
             if let Some(kind) = build_kind(&entry.name, found) {
@@ -1521,12 +1524,24 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
     }
 
     // The home caches, by device and inode: mclean's scan leaves them to their own step
-    let cache_ids: HashSet<(u64, u64)> = super::caches::roots(home)
-        .iter()
-        .filter_map(|root| fs::symlink_metadata(root).ok())
-        .filter(fs::Metadata::is_dir)
-        .map(|meta| (meta.dev(), meta.ino()))
-        .collect();
+    let ids = |folders: Vec<PathBuf>| -> HashSet<(u64, u64)> {
+        folders
+            .iter()
+            .filter_map(|folder| fs::symlink_metadata(folder).ok())
+            .filter(fs::Metadata::is_dir)
+            .map(|meta| (meta.dev(), meta.ino()))
+            .collect()
+    };
+    let cache_ids = ids(super::caches::roots(home));
+    let mut work = HashMap::new();
+    for place in guards::work_places(home) {
+        let builds = if guards::built_around(&place, home) {
+            Builds::No
+        } else {
+            Builds::Below
+        };
+        work.extend(ids(vec![place]).into_iter().map(|id| (id, builds)));
+    }
     // Each root once: one inside another is part of it
     roots.sort_by(|a, b| a.0.cmp(&b.0));
     let mut items = Vec::new();
@@ -1602,11 +1617,13 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
         let in_project = path.parent().is_some_and(|up| packages.contains(up));
         // What mclean's scan leaves alone, run in the home folder: the home caches, folders set
         // aside, ~/Library, the hidden folders and those for apps and media in home, the system
-        // folders, app bundles, a node_modules with no package.json beside it
+        // folders, app bundles, a node_modules with no package.json beside it. Of the hidden
+        // folders, those where coding agents work are scanned, for Rust build folders only.
+        let rust_only = work.contains_key(&id);
         let untouched = cache_ids.contains(&id)
             || is_aside(name)
             || path.starts_with(&library)
-            || (path.parent() == Some(home.as_path()) && guards::apart_at_home(name))
+            || (path.parent() == Some(home.as_path()) && guards::apart_at_home(name) && !rust_only)
             || places.guarded.over(&path).is_some()
             || super::is_app_bundle(&path, name)
             || (name == "node_modules" && !in_project);
@@ -1619,6 +1636,13 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
         let in_logs = path.parent().and_then(Path::file_name) == Some(OsStr::new("logs"));
         let logs = !untouched && network && in_logs;
         let git = name == ".git";
+        // A root with no total was not listed with others: a scan would start in it
+        let ran = path.parent().is_some_and(|up| built.contains(up));
+        let builds_by = match parent {
+            _ if ran => Builds::No,
+            None => Builds::Below,
+            Some(_) => work.get(&id).copied().unwrap_or(Builds::Here),
+        };
         items.push(Item {
             path,
             comps,
@@ -1631,6 +1655,8 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
             git,
             logs,
             untouched,
+            rust_only,
+            builds: builds_by,
             in_project,
             home: Some(id) == home_id,
             marker,
@@ -1644,6 +1670,7 @@ fn start(places: &Places, scope: Scope, io: &Io<'_>, catalog: &Catalog) -> Start
         linked,
         protected,
         caches: cache_ids,
+        work,
         unopened,
         cloud,
     }
@@ -1671,9 +1698,13 @@ struct Item {
     logs: bool,
     // In what mclean's scan leaves alone: a home cache, a folder set aside, a system folder,
     // ~/Library, a hidden folder or one for apps or media in the home folder, an app bundle, a
-    // node_modules with no package.json beside it. No build output, log folder or o1js cache is
-    // found there.
+    // node_modules with no package.json beside it, a build folder that holds something else. No
+    // build output, log folder or o1js cache is found there.
     untouched: bool,
+    // Where a coding agent works: only Rust build folders are found there
+    rust_only: bool,
+    // Where Cargo's own files tell build output
+    builds: Builds,
     // A package.json is beside it: mclean's scan cleans an o1js cache in it
     in_project: bool,
     // It is the home folder: a root, or met in a folder that holds it. Its own files count before
@@ -1780,8 +1811,10 @@ struct Batch {
 struct Rules {
     catalog: Catalog,
     protected: HashSet<(u64, u64)>,
-    // The home caches, and the home folder, by device and inode
+    // The home caches, the folders where coding agents work, and the home folder, by device and
+    // inode
     caches: HashSet<(u64, u64)>,
+    work: HashMap<(u64, u64), Builds>,
     home: Option<(u64, u64)>,
     scope: Scope,
     // The current directory and the folders above it, and whether macOS may ask about them
@@ -1888,6 +1921,13 @@ fn work(state: &Mutex<Walk>, wake: &Condvar, rules: &Rules, io: &Io<'_>) {
             batch: None,
         };
         let listing = (io.list)(&finish.item.path);
+        if let Ok(entries) = &listing
+            && let Some(bytes) = settle_build(&mut finish.item, entries)
+        {
+            let mut walk = lock(state);
+            walk.builds.push((Kind::Target, bytes, finish.item.node));
+            finish.item.build = Some(walk.builds.len() - 1);
+        }
         finish.batch = Some(examine(&finish.item, listing, rules));
     }
 }
@@ -1910,6 +1950,35 @@ impl Drop for Finish<'_> {
         walk.pending -= 1;
         if queued || walk.pending == 0 {
             self.wake.notify_all();
+        }
+    }
+}
+
+// Goes by Cargo's own files in a folder, as mclean's scan does, where the listing shows that a build
+// ran in it: the folder's own blocks if it is build output, whatever its name
+fn settle_build(item: &mut Item, entries: &[Entry]) -> Option<u64> {
+    let elsewhere = item.untouched || item.git || item.logs || item.home || item.build.is_some();
+    if elsewhere || item.builds == Builds::No || !ran_in(entries) {
+        return None;
+    }
+    let made = if item.builds == Builds::Here {
+        guards::cargo_made(&item.path)
+    } else {
+        CargoMade::Around
+    };
+    match made {
+        CargoMade::No => None,
+        CargoMade::Around => {
+            item.builds = Builds::No;
+            None
+        }
+        CargoMade::Shared(_) => {
+            item.untouched = true;
+            None
+        }
+        CargoMade::Whole(_) => {
+            let meta = fs::symlink_metadata(&item.path);
+            Some(meta.map_or(0, |meta| disk_bytes(&meta)))
         }
     }
 }
@@ -1941,7 +2010,7 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
     // Where build output and log folders can start: not inside either, nor in a .git, nor in what
     // mclean's scan leaves alone
     let free = item.build.is_none() && !item.git && !item.logs && !item.untouched;
-    let keys: HashSet<&str> = if free {
+    let keys: HashSet<&str> = if free && !item.rust_only {
         let files = entries
             .iter()
             .filter(|entry| entry.meta.as_ref().is_ok_and(fs::Metadata::is_file))
@@ -1987,15 +2056,20 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
             }
             // The home folder's Library, hidden folders and those for apps and media, where the
             // walk meets the home folder in a folder holding it; an app bundle, which mclean's scan
-            // never enters
-            let untouched = item.untouched
+            // never enters. Where a coding agent works, all but Rust build folders.
+            let place = rules.work.get(&id).copied();
+            let work = place.is_some();
+            let kind = build_kind(name, found);
+            let network = matches!(name.to_str(), Some("devnet" | "testnet" | "mainnet"));
+            let not_rust = kind.is_some_and(|kind| kind != Kind::Target) || (in_logs && network);
+            let untouched = (item.untouched && !work)
                 || rules.caches.contains(&id)
                 || is_aside(name)
-                || (item.home && guards::apart_at_home(name))
+                || (item.home && guards::apart_at_home(name) && !work)
                 || super::is_app_bundle(&path, name)
-                || (name == "node_modules" && !found.0);
-            let build = build_kind(name, found).filter(|_| free && !untouched);
-            let network = matches!(name.to_str(), Some("devnet" | "testnet" | "mainnet"));
+                || (name == "node_modules" && !found.0)
+                || (item.rust_only && not_rust);
+            let build = kind.filter(|_| free && !untouched);
             let comps = item.comps + 1;
             let hit = rules.catalog.find(&item.path, name, comps, false);
             let depth = item.depth + 1;
@@ -2016,6 +2090,12 @@ fn examine(item: &Item, listing: io::Result<Vec<Entry>>, rules: &Rules) -> Batch
                     git: item.git || name == ".git",
                     logs: item.logs || (free && !untouched && in_logs && network),
                     untouched,
+                    rust_only: item.rust_only || work,
+                    builds: match (place, item.builds) {
+                        (Some(builds), _) => builds,
+                        (None, Builds::No) => Builds::No,
+                        (None, _) => Builds::Here,
+                    },
                     in_project: found.0,
                     home: rules.home == Some(id),
                     marker: hit.and_then(|row| rules.catalog.marker(row)),
@@ -2494,6 +2574,7 @@ pub(crate) fn report(places: &Places, scope: Scope, io: &Io<'_>) -> Report {
         catalog,
         protected: start.protected,
         caches: start.caches,
+        work: start.work,
         home: start.home,
         scope,
         holding_cwd: places.holding_cwd.clone(),
@@ -3495,7 +3576,9 @@ fn freeable(report: &Report, home: &Path) -> Vec<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{DAY, KEY_NAMES, chmod, cutoff, du, link, listing, put, put_key, scratch};
+    use crate::tests::{
+        DAY, KEY_NAMES, chmod, cutoff, du, link, listing, put, put_cargo, put_key, scratch,
+    };
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
@@ -4507,6 +4590,136 @@ Build Cache     0         0         0B        0B
             line.starts_with("  build output: 3 node_modules ("),
             "{line}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_folders_cargo_made_are_tallied_like_mclean_scans() {
+        let (root, home) = tree("info-told");
+        let tmp = root.join("tmp");
+        let project = |dir: &Path| {
+            for file in [
+                "package.json",
+                "node_modules/m/f",
+                ".next/f",
+                "Cargo.toml",
+                "target/f",
+            ] {
+                put(&dir.join(file), 9_000, SystemTime::now());
+            }
+            put(&dir.join("logs/devnet/old"), 9_000, cutoff() - DAY);
+            put_key(&dir.join("cache"), "srs-fp-65536", 9_000);
+            put_cargo(&dir.join("out"));
+            // Not found where only Rust build folders are: they are in what stays there
+            put_cargo(&dir.join("node_modules/tool/out"));
+            put_cargo(&dir.join("logs/devnet/out"));
+            put_cargo(&dir.join(".next/out"));
+        };
+        for dir in [
+            "w/app",
+            "w/app/.claude/worktrees/one",
+            // Where coding agents work. A build ran in two of the places themselves, below.
+            ".claude/worktrees/one",
+            ".claude-worktrees/one",
+            ".codex/worktrees/one",
+            ".cursor/worktrees/one",
+            ".gemini/antigravity/brain/one/scratch",
+            ".gemini/antigravity-ide/worktrees/one",
+            // Their own files, and another program's
+            ".claude/plugins/tool",
+            ".gemini/antigravity/brain/one",
+            ".other/worktrees/one",
+        ] {
+            project(&home.join(dir));
+        }
+        for dir in [
+            // Roots themselves
+            "build",
+            ".claude-worktrees",
+            ".claude-worktrees/build",
+            ".codex/worktrees",
+            "w/deep/build/tmp/nested",
+            "w/deep/build",
+            // One that holds something else, and a folder a build ran in
+            "w/shared",
+            "w/shared/tmp/inner",
+            "w/notes",
+            "w/notes/inner",
+            "w/repo/.git/build",
+        ] {
+            put_cargo(&home.join(dir));
+        }
+        fill(
+            &home,
+            &["w/shared/notes", "w/notes/Cargo.toml", "w/notes/target/f"],
+        );
+        // A build ran in a folder above a place, and one in the home folder, which is around none
+        fill(
+            &home,
+            &[
+                ".gemini/antigravity-ide/.rustc_info.json",
+                ".rustc_info.json",
+            ],
+        );
+        // Below a listed folder: its entries are roots
+        put_cargo(&tmp.join("build"));
+        put_cargo(&tmp.join("around"));
+        fs::remove_file(tmp.join("around/CACHEDIR.TAG")).unwrap();
+        put_cargo(&tmp.join("around/inner"));
+        // A root a scan would start in: it goes by the folders in it. And a listed folder a build
+        // ran in.
+        let (whole, ran, started) = (root.join("whole"), root.join("ran"), root.join("started"));
+        for dir in [&whole, &ran, &started] {
+            put_cargo(dir);
+            put_cargo(&dir.join("inner"));
+        }
+        fs::remove_file(whole.join(".rustc_info.json")).unwrap();
+        fill(&ran, &["app/Cargo.toml", "app/target/f"]);
+        // A file with a link in two of them counts once, one linked elsewhere in none
+        let deps = |folder: &str| home.join(folder).join("debug/deps/x");
+        fs::hard_link(deps("build"), home.join("w/deep/build/debug/linked")).unwrap();
+        fs::hard_link(deps("w/app/out"), home.join("w/elsewhere")).unwrap();
+
+        let mut places = places(&home);
+        places.system = vec![
+            (tmp.clone(), Take::Owned),
+            (whole.clone(), Take::Whole),
+            (started.clone(), Take::Whole),
+            (ran.clone(), Take::Entries),
+        ];
+        let run = measure(&places, Scope::Default, None);
+        let plans = [&home, &tmp, &whole, &started, &ran].map(|start| {
+            let avoid = Avoid::new(Some(&home));
+            plan_cleanup(start, cutoff(), Modules::Remove, avoid)
+        });
+        for (tally, kind) in
+            run.report
+                .builds
+                .iter()
+                .zip([Kind::NodeModules, Kind::Next, Kind::Target])
+        {
+            let dirs: Vec<&BuildDir> = plans
+                .iter()
+                .flat_map(|plan| &plan.dirs)
+                .filter(|dir| dir.kind == kind)
+                .collect();
+            let planned = (
+                dirs.len() as u32,
+                dirs.iter().map(|dir| dir.size).sum::<u64>(),
+            );
+            assert_eq!((tally.count, tally.bytes), planned, "{}", kind.name());
+        }
+        let counts: Vec<u32> = run.report.builds.iter().map(|tally| tally.count).collect();
+        // Rust: out and target in the two projects and in three places, by its name only in the two
+        // a build ran in and the one below another; ~/build, w/deep/build, tmp/build and whole/inner; and the two beside a
+        // Cargo.toml in folders a build ran in
+        assert_eq!(counts, [2, 2, 2 * 5 + 3 + 4 + 2]);
+        let logs: usize = plans.iter().map(|plan| plan.logs.len()).sum();
+        assert_eq!((run.report.old_logs.count as usize, logs), (2, 2));
+        let keys: usize = plans.iter().map(|plan| plan.keys.len()).sum();
+        assert_eq!((run.report.keys.count as usize, keys), (2, 2));
+        // The keys in the agents' folders are not listed as someone's copies either
+        assert_eq!(run.report.kept_keys, []);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5805,6 +6018,7 @@ Build Cache     0         0         0B        0B
             catalog: Catalog::new(Path::new("/Users/me"), 501, None, None),
             protected: HashSet::new(),
             caches: HashSet::new(),
+            work: HashMap::new(),
             home: None,
             scope: Scope::Default,
             holding_cwd: HashSet::new(),
@@ -5824,6 +6038,8 @@ Build Cache     0         0         0B        0B
             git: false,
             logs: false,
             untouched: true,
+            rust_only: false,
+            builds: Builds::Here,
             in_project: false,
             home: false,
             marker: None,

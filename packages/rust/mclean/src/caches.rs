@@ -1461,7 +1461,7 @@ fn dir_item(
     home: &Path,
     warnings: &mut u32,
 ) -> Result<Item, String> {
-    match tree_bytes(&path, meta, warnings) {
+    match tree_bytes(&path, meta, &HashSet::new(), warnings) {
         Some(size) => Ok(Item {
             size,
             id: file_id(meta),
@@ -1896,7 +1896,7 @@ fn delete_aside(aside: &Path, item: &Item, outcome: &mut Outcome) -> Option<u64>
     }
     let freed = item
         .size
-        .saturating_sub(left_behind(aside, item.id, item.size));
+        .saturating_sub(left_behind(aside, item.id, item.size, &HashSet::new()));
     let note = if freed > 0 {
         format!(", {} of it went", format_size(freed))
     } else {

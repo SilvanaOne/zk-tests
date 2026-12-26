@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -31,6 +31,8 @@ mod caches;
 mod guards;
 #[cfg(target_os = "macos")]
 mod info;
+
+use guards::CargoMade;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Files in logs/devnet, logs/testnet and logs/mainnet not modified for this long are removed
@@ -75,9 +77,11 @@ Usage: mclean [-n | --dry-run] [-y | --yes] [--fast]
 Scans the current directory and everything below it, prints what it would do, and asks first.
 In this order, it:
   removes build directories: node_modules (not with --fast) and .next next to a package.json,
-  target next to a Cargo.toml. One stays while a program uses it (a build that runs, a dev
-  server), or if git tracks files in it; a target's deploy/*-keypair.json files, the addresses
-  of Solana programs, always stay
+  target next to a Cargo.toml, and one of any name that Cargo made for its builds: it has
+  Cargo's CACHEDIR.TAG and .rustc_info.json, a lock file of Cargo's one or two folders down, and
+  nothing but build output at its top. One stays while a program uses it (a build that runs, a
+  dev server), or if git tracks files in it; a target's deploy/*-keypair.json files, the
+  addresses of Solana programs, always stay
   removes every regular file older than 30 days (last modified), whatever its name, at any
   depth, in logs/devnet, logs/testnet and logs/mainnet; the folders, symlinks, sockets and
   FIFOs stay
@@ -108,11 +112,16 @@ clones remain; the free space line shows the real gain.
 Symbolic links are never followed. The scan skips .git directories, app bundles, other volumes
 mounted below it, and a node_modules with no package.json beside it: it holds installed tools,
 such as npm in Homebrew's. Started inside a node_modules, it plans nothing there. A build
-directory goes whole, with any .git or node_modules inside it.
+directory goes whole, with any .git or node_modules inside it; but one told by Cargo's files
+stays if a folder at its top is a project, with a .git or a Cargo.toml.
 It leaves the home caches to their own step, and in a home folder (HOME, or the one the user
 database gives the folder's owner) it skips Library and the hidden folders, where programs keep
 their data, and Applications, Pictures, Movies and Music. Started inside Library or a hidden
-folder, it cleans only the git checkouts below it.
+folder other than a coding agent's, it cleans only the git checkouts below it.
+Of the hidden folders it does scan those where coding agents work: worktrees in ~/.claude,
+~/.codex, ~/.cursor and ~/.gemini, ~/.claude-worktrees, and the scratch folders in ~/.gemini.
+There it removes Rust build directories only. The rest of those agents' folders it never scans,
+wherever it starts.
 On macOS it never scans /Applications, /Library, /System, /opt, /usr, /private/etc, /private/var
 (but the temporary folders in it), /nix, /bin, /sbin and /cores, wherever it starts.
 Run it at or above a logs directory, and above a folder of prover keys: from inside logs/devnet
@@ -186,6 +195,10 @@ struct BuildDir {
     path: PathBuf,
     size: u64,
     id: (u64, u64),
+    // Told by Cargo's own files in it, not by its name and the Cargo.toml beside it
+    told: bool,
+    // The files with more links whose bytes are in size
+    linked: HashSet<(u64, u64)>,
 }
 
 // A folder that stays and the files in it that go: a logs/devnet, logs/testnet or logs/mainnet
@@ -222,14 +235,15 @@ struct Plan {
     kept: Vec<String>,
     in_use: u32,
     // Where the walk does not go; why it did not start, the start being in a home cache, a folder
-    // set aside or a system folder; and the home folders whose Library and the like it passed by,
-    // and the system folders
+    // set aside, a system folder or among a coding agent's own files; and the home folders whose
+    // Library and the like it passed by, and the system folders
     avoid: Avoid,
     held: Option<String>,
     passed_homes: Vec<PathBuf>,
     passed_system: Vec<PathBuf>,
     // The folder with programs' data the scan started in, ~/Library or a hidden one in a home
-    // folder: only the git checkouts below it are the user's work
+    // folder: only the git checkouts below it are the user's work, and in a coding agent's only
+    // the Rust build folders in its worktrees and scratch folders go
     data: Option<PathBuf>,
 }
 
@@ -238,8 +252,38 @@ struct Plan {
 struct Place {
     // A package.json is beside it
     in_project: bool,
-    // It is not, or is in a git checkout, in a folder with programs' data
-    ours: bool,
+    goes: Goes,
+    builds: Builds,
+}
+
+// What the scan plans to remove of what it finds in a folder
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Goes {
+    // Every kind: the user's work
+    All,
+    // Rust build folders only: where a coding agent works
+    Rust,
+    // Nothing: programs' data, until the walk comes to a git checkout
+    Nothing,
+    // The same in a home folder where a coding agent works: in a checkout Rust build folders only
+    NothingAtWork,
+}
+
+impl Goes {
+    fn takes(self, kind: Kind) -> bool {
+        self == Goes::All || (self == Goes::Rust && kind == Kind::Target)
+    }
+}
+
+// Where the scan goes by Cargo's own files to tell a build folder
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Builds {
+    // In the folder itself and below it
+    Here,
+    // Only below it: the walk started in it, or it is there for others to put builds in
+    Below,
+    // Not at all: it is in a folder a build ran in, and may be a part of that build
+    No,
 }
 
 // Where the scan does not go. The home caches: their own step cleans HOME's, whatever it decides
@@ -934,15 +978,51 @@ fn scan_directory(
             .iter()
             .any(|entry| entry.file_name() == name && entry.file_type().is_ok_and(|t| t.is_file()))
     };
+    let has_entry = |name: &str| entries.iter().any(|entry| entry.file_name() == name);
     let in_package = has_file("package.json");
     // Where programs keep their data, a git checkout is the user's work, unless that folder itself
     // is one: a tool installed so, as ~/.nvm
-    let ours = place.ours
-        || (plan.data.as_deref() != Some(dir)
-            && entries.iter().any(|entry| entry.file_name() == ".git"));
+    let is_checkout = plan.data.as_deref() != Some(dir) && has_entry(".git");
+    let goes = match place.goes {
+        Goes::Nothing if is_checkout => Goes::All,
+        Goes::NothingAtWork if is_checkout => Goes::Rust,
+        goes => goes,
+    };
+    let ours = goes == Goes::All;
+    // A build folder Cargo made, whatever its name and with no Cargo.toml beside it. Not a home
+    // folder, whatever is in it.
+    let mut builds = place.builds;
+    if builds != Builds::No && at_home.is_none() && has_entry(guards::RUSTC_INFO) {
+        let made = if builds == Builds::Here && goes.takes(Kind::Target) {
+            guards::cargo_made(dir)
+        } else {
+            CargoMade::Around
+        };
+        match made {
+            CargoMade::No => {}
+            CargoMade::Around => builds = Builds::No,
+            CargoMade::Shared(others) => {
+                plan.kept.push(format!(
+                    "Keep {}: {}: it also holds {}",
+                    Kind::Target.name(),
+                    dir.display(),
+                    some_of(&others)
+                ));
+                return;
+            }
+            CargoMade::Whole(_) => {
+                plan_or_keep(Kind::Target, dir.to_path_buf(), meta, true, plan);
+                return;
+            }
+        }
+    }
     // A key folder outside a project is a copy someone keeps: o1js writes where a program runs
     if place.in_project && ours {
         plan_keys(dir, &entries, plan);
+    }
+    // Of a home folder's hidden folders, those where coding agents work are scanned all the same
+    if at_home.is_some() {
+        scan_work_places(guards::work_places(dir), dir, cutoff, plan);
     }
     for entry in &entries {
         // file_type() does not follow symlinks: a linked directory is never entered or removed
@@ -1000,7 +1080,8 @@ fn scan_directory(
                 {
                     let place = Place {
                         in_project: false,
-                        ours,
+                        goes,
+                        builds: Builds::Below,
                     };
                     scan_directory(&inner, &meta, place, cutoff, plan);
                 }
@@ -1038,26 +1119,68 @@ fn scan_directory(
                 // Recursively process subdirectories
                 let place = Place {
                     in_project: in_package,
-                    ours,
+                    goes,
+                    builds: if builds == Builds::No {
+                        Builds::No
+                    } else {
+                        Builds::Here
+                    },
                 };
                 scan_directory(&path, &meta, place, cutoff, plan);
                 continue;
             }
         };
-        // A program's own, where programs keep their data
-        if !ours {
-            continue;
+        // A program's own, where programs keep their data, or not Rust's, where an agent works
+        if goes.takes(kind) {
+            plan_or_keep(kind, path, &meta, false, plan);
         }
-        if let Some(why) = why_kept(kind, &path, plan) {
-            plan.kept
-                .push(format!("Keep {}: {}: {why}", kind.name(), path.display()));
-            continue;
-        }
-        // The one sign of life in a scan that takes a minute or more
-        err!("Sizing {}: {}", kind.name(), path.display());
-        let dev = plan.dev;
-        plan_build_dir(kind, path, &meta, dev, plan);
     }
+}
+
+// Scans the folders below home where coding agents work, for Rust build folders only
+fn scan_work_places(places: Vec<PathBuf>, home: &Path, cutoff: SystemTime, plan: &mut Plan) {
+    for path in places {
+        let place = Place {
+            in_project: false,
+            goes: Goes::Rust,
+            builds: if guards::built_around(&path, home) {
+                Builds::No
+            } else {
+                Builds::Below
+            },
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir()
+            && meta.dev() == plan.dev
+            && !plan.avoid.caches.contains_key(&file_id(&meta))
+        {
+            scan_directory(&path, &meta, place, cutoff, plan);
+        }
+    }
+}
+
+// The first of some names and how many more there are
+fn some_of(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => name.clone(),
+        [name, more @ ..] => format!("{name} and {} more", more.len()),
+    }
+}
+
+// Plans a build folder's removal, or says why it stays
+fn plan_or_keep(kind: Kind, path: PathBuf, meta: &fs::Metadata, told: bool, plan: &mut Plan) {
+    if let Some(why) = why_kept(kind, &path, plan) {
+        plan.kept
+            .push(format!("Keep {}: {}: {why}", kind.name(), path.display()));
+        return;
+    }
+    // The one sign of life in a scan that takes a minute or more
+    err!("Sizing {}: {}", kind.name(), path.display());
+    let dev = plan.dev;
+    plan_build_dir(kind, path, meta, told, dev, plan);
 }
 
 // Why a build folder stays, if it does: a program uses it, git tracks files in it, or nobody can
@@ -1101,7 +1224,14 @@ fn warn_untold(uses: &guards::Uses, e: &str, warnings: &mut u32) {
 
 // Sizes a build dir and plans it, unless something below it is not on device dev: that is another
 // volume mounted inside, which removing the directory would empty
-fn plan_build_dir(kind: Kind, path: PathBuf, meta: &fs::Metadata, dev: u64, plan: &mut Plan) {
+fn plan_build_dir(
+    kind: Kind,
+    path: PathBuf,
+    meta: &fs::Metadata,
+    told: bool,
+    dev: u64,
+    plan: &mut Plan,
+) {
     let owner = Owner::Dir(plan.dirs.len());
     // A map of its own: a directory dropped here must leave no links counted
     let mut shared = SharedInodes::new();
@@ -1115,25 +1245,42 @@ fn plan_build_dir(kind: Kind, path: PathBuf, meta: &fs::Metadata, dev: u64, plan
     };
     let mut size = disk_bytes(meta) + contents;
     if kind == Kind::Target {
-        match guards::beside_keypairs(&path) {
-            Ok(None) => {}
-            Ok(Some(contents)) => {
-                plan.kept.push(format!(
-                    "Keep {} Solana program keypair(s) in {}: no build makes the same one again",
-                    contents.keypairs.len(),
-                    path.join("deploy").display()
-                ));
-                if contents.going.is_empty() {
-                    return;
-                }
-                size = size.saturating_sub(contents.staying(&path));
-            }
+        // One told by its name keeps those of its own deploy folder
+        let found = if told {
+            guards::keypairs_in(&path).map(|keypairs| (keypairs, true))
+        } else {
+            guards::beside_keypairs(&path).map(|contents| match contents {
+                None => (Vec::new(), true),
+                Some(contents) => (contents.keypairs, !contents.going.is_empty()),
+            })
+        };
+        let (keypairs, more) = match found {
+            Ok(found) => found,
             Err(e) => {
                 let message = format!("not removing {}: {e}", path.display());
                 warn(&mut plan.warnings, &message);
                 return;
             }
+        };
+        let mut folders: BTreeMap<&Path, usize> = BTreeMap::new();
+        for folder in keypairs.iter().filter_map(|keypair| keypair.parent()) {
+            *folders.entry(folder).or_default() += 1;
         }
+        for (folder, count) in folders {
+            plan.kept.push(format!(
+                "Keep {count} Solana program keypair(s) in {}: no build makes the same one again",
+                folder.display()
+            ));
+        }
+        if !more {
+            return;
+        }
+        let stays = if told {
+            guards::with_tags(&path, keypairs)
+        } else {
+            keypairs
+        };
+        size = size.saturating_sub(guards::staying(&path, &stays));
     }
     merge_shared(&mut plan.shared, shared);
     plan.dirs.push(BuildDir {
@@ -1141,6 +1288,8 @@ fn plan_build_dir(kind: Kind, path: PathBuf, meta: &fs::Metadata, dev: u64, plan
         path,
         size,
         id: file_id(meta),
+        told,
+        linked: HashSet::new(),
     });
 }
 
@@ -1160,7 +1309,7 @@ const KEY_HEADER: &str = ".header";
 // The entries of o1js's cache among the names of a folder's regular files, sorted. Each is two
 // files, the data in <name> and its version in <name>.header, named for a program's prover or
 // verification key, or for the points all programs share: srs-fp-65536, lagrange-basis-fq-16384.
-// The names alone tell: mclean info opens no file.
+// The names alone tell: no key file is opened.
 pub(crate) fn key_entries<'a>(files: impl Iterator<Item = &'a OsStr>) -> Vec<&'a str> {
     let named: HashSet<&str> = files
         .filter_map(OsStr::to_str)
@@ -1386,12 +1535,15 @@ fn merge_shared(into: &mut SharedInodes, from: SharedInodes) {
 // Adds each hard-linked file whose links are all in the plan, once, to the item that met it
 // first. One with a link elsewhere (a node_modules hard-linked to a package store) frees nothing.
 fn settle_shared(plan: &mut Plan) {
-    for file in plan.shared.values() {
+    for (id, file) in &plan.shared {
         if file.links_seen < file.links {
             continue;
         }
         match file.owner {
-            Owner::Dir(dir) => plan.dirs[dir].size += file.bytes,
+            Owner::Dir(dir) => {
+                plan.dirs[dir].size += file.bytes;
+                plan.dirs[dir].linked.insert(*id);
+            }
             Owner::Log(folder, log) => plan.logs[folder].files[log].size += file.bytes,
             Owner::Key(folder, key) => plan.keys[folder].files[key].size += file.bytes,
         }
@@ -1421,19 +1573,60 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
         ));
         return plan;
     }
-    let mut ours = true;
-    if let Some((folder, name)) = plan.avoid.home_entry(start) {
+    let mut goes = Goes::All;
+    // The agents' folders in home folders, if start is where one works. More than one if it has a
+    // home folder of its own there.
+    let at_work = plan.avoid.homes.iter().filter_map(|(_, home)| {
+        let places = guards::work_places(home);
+        let place = places.iter().find(|place| start.starts_with(place))?;
+        let name = place.strip_prefix(home).ok()?.components().next()?;
+        Some(home.join(name))
+    });
+    let at_work: Vec<PathBuf> = at_work.collect();
+    // And the places below start, if it is among an agent's own files, with that home folder
+    let mut below = None;
+    // The nearest home folder's rules first
+    if let Some((folder, name)) = plan.avoid.home_entry(start)
+        && !at_work.iter().any(|agents| agents == folder)
+    {
         if name == "Applications" {
             plan.held = Some(format!("installed programs are in {}", folder.display()));
             return plan;
         }
-        if guards::holds_data(name) {
-            ours = start
+        if guards::is_agents(name) {
+            let home = folder.parent().unwrap_or(folder).to_path_buf();
+            let mut places = guards::work_places(&home);
+            places.retain(|place| place.starts_with(start));
+            if places.is_empty() {
+                plan.held = Some(format!(
+                    "a coding agent keeps its programs and data in {}, and only its worktrees and scratch folders are cleaned",
+                    folder.display()
+                ));
+                return plan;
+            }
+            plan.data = Some(folder.to_path_buf());
+            below = Some((places, home));
+        } else if guards::holds_data(name) {
+            let checkout = start
                 .ancestors()
                 .take_while(|above| *above != folder)
                 .any(guards::is_checkout);
+            if !checkout {
+                goes = if at_work.is_empty() {
+                    Goes::Nothing
+                } else {
+                    Goes::NothingAtWork
+                };
+            }
             plan.data = Some(folder.to_path_buf());
         }
+    }
+    if goes == Goes::All
+        && below.is_none()
+        && let Some(agents) = at_work.into_iter().next()
+    {
+        goes = Goes::Rust;
+        plan.data = Some(agents);
     }
     // A start inside a node_modules is all node_modules: nothing below it is build output, even
     // next to a package's own package.json
@@ -1451,12 +1644,23 @@ fn plan_cleanup(start: &Path, cutoff: SystemTime, modules: Modules, avoid: Avoid
         }
     };
     plan.dev = meta.dev();
-    // As for a log folder, a key folder is found from above it, not from inside
-    let place = Place {
-        in_project: false,
-        ours,
-    };
-    scan_directory(start, &meta, place, cutoff, &mut plan);
+    if let Some((places, home)) = below {
+        scan_work_places(places, &home, cutoff, &mut plan);
+    } else {
+        // As for a log folder, a key folder is found from above it, not from inside. A build that
+        // ran in a folder above can have the start as a part of it.
+        let homes = &plan.avoid.homes;
+        let in_build = start.ancestors().skip(1).any(|above| {
+            fs::symlink_metadata(above.join(guards::RUSTC_INFO)).is_ok()
+                && !homes.iter().any(|(_, home)| home == above)
+        });
+        let place = Place {
+            in_project: false,
+            goes,
+            builds: if in_build { Builds::No } else { Builds::Below },
+        };
+        scan_directory(start, &meta, place, cutoff, &mut plan);
+    }
     settle_shared(&mut plan);
     plan
 }
@@ -1530,7 +1734,7 @@ fn print_file_plan(plan: &Plan) {
     }
     for home in &plan.passed_homes {
         out!(
-            "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data",
+            "Not scanned: Library, Applications, Pictures, Movies, Music and the hidden folders in {}, where programs and macOS keep their data, but for the worktrees and scratch folders of coding agents, where only Rust build folders are cleaned",
             home.display()
         );
     }
@@ -1547,10 +1751,17 @@ fn print_file_plan(plan: &Plan) {
         );
     }
     if let Some(folder) = &plan.data {
-        out!(
-            "Not scanned: anything but git checkouts in {}, where programs keep their data",
-            folder.display()
-        );
+        if folder.file_name().is_some_and(guards::is_agents) {
+            out!(
+                "Not scanned: anything but the worktrees and scratch folders in {}, where a coding agent keeps its programs and data; only Rust build folders are cleaned there",
+                folder.display()
+            );
+        } else {
+            out!(
+                "Not scanned: anything but git checkouts in {}, where programs keep their data",
+                folder.display()
+            );
+        }
     }
     for dir in &plan.dirs {
         out!(
@@ -1741,21 +1952,9 @@ fn execute(plan: &Plan) -> Outcome {
     let uses = &plan.avoid.uses;
     uses.forget();
     for dir in &plan.dirs {
-        let why = match uses.of(dir.kind, &dir.path, guards::RECENT) {
-            Ok(None) => {
-                remove_build_dir(dir, &plan.start, &mut outcome);
-                continue;
-            }
-            Ok(Some(users)) => {
-                outcome.in_use += 1;
-                users
-            }
-            Err(e) => {
-                warn_untold(uses, &e, &mut outcome.warnings);
-                UNTOLD.to_string()
-            }
-        };
-        out!("Keep {}: {}: {why}", dir.kind.name(), dir.path.display());
+        if unused(dir, uses, &mut outcome) {
+            remove_build_dir(dir, &plan.start, uses, &mut outcome);
+        }
     }
     for folder in &plan.logs {
         out!(
@@ -1788,7 +1987,24 @@ fn execute(plan: &Plan) -> Outcome {
     outcome
 }
 
-fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
+// Whether no program uses a build folder by now. If one does, or nobody can tell, says that it stays.
+fn unused(dir: &BuildDir, uses: &guards::Uses, outcome: &mut Outcome) -> bool {
+    let why = match uses.of(dir.kind, &dir.path, uses.recent) {
+        Ok(None) => return true,
+        Ok(Some(users)) => {
+            outcome.in_use += 1;
+            users
+        }
+        Err(e) => {
+            warn_untold(uses, &e, &mut outcome.warnings);
+            UNTOLD.to_string()
+        }
+    };
+    out!("Keep {}: {}: {why}", dir.kind.name(), dir.path.display());
+    false
+}
+
+fn remove_build_dir(dir: &BuildDir, start: &Path, uses: &guards::Uses, outcome: &mut Outcome) {
     // Still the same real directory: a symlink put in its place is left alone
     let same_dir = |meta: &fs::Metadata| meta.is_dir() && file_id(meta) == dir.id;
     // Before the check: a blocked terminal must not widen the gap between the check and the removal
@@ -1801,12 +2017,16 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
     if !recheck(&dir.path, start, same_dir, outcome) {
         return;
     }
+    if dir.told {
+        remove_told(dir, start, uses, outcome);
+        return;
+    }
     // Asked again: a build may have made a keypair since the scan
     if dir.kind == Kind::Target {
         match guards::beside_keypairs(&dir.path) {
             Ok(None) => {}
             Ok(Some(contents)) => {
-                remove_beside_keypairs(dir, &contents, outcome);
+                remove_beside_keypairs(dir, start, uses, &contents, outcome);
                 return;
             }
             Err(e) => {
@@ -1821,20 +2041,37 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
             outcome.skip(&dir.path);
             return;
         }
-        err!(
-            "Warning: Failed to remove {}: {e}. Trying alternative method...",
-            dir.path.display()
-        );
-        // That removal can take minutes, and the path may name something else by now
-        if !recheck(&dir.path, start, same_dir, outcome) {
-            let left = left_behind(&dir.path, dir.id, dir.size);
-            outcome.tally(dir.kind).bytes += dir.size.saturating_sub(left);
+        err!("Warning: Failed to remove {}: {e}", dir.path.display());
+        // That removal can take minutes: the path may name something else by now, or a program
+        // started that writes to it, which can be why it failed
+        let no_keypairs = || match guards::beside_keypairs(&dir.path) {
+            Ok(None) => true,
+            _ => dir.kind != Kind::Target,
+        };
+        let mut again = unused(dir, uses, outcome);
+        if again && !no_keypairs() {
+            outcome.skip(&dir.path);
+            again = false;
+        }
+        // Last: the questions can take seconds
+        if !(again && recheck(&dir.path, start, same_dir, outcome)) {
+            let left = if fs::symlink_metadata(&dir.path).is_err() {
+                // Moved or removed by someone else: that is not mclean's to count
+                dir.size
+            } else {
+                left_behind(&dir.path, dir.id, dir.size, &dir.linked)
+            };
+            let freed = dir.size.saturating_sub(left);
+            outcome.tally(dir.kind).bytes += freed;
+            if freed > 0 {
+                out!("  partly removed: {} went", format_size(freed));
+            }
             return;
         }
+        err!("Trying alternative method...");
         if let Err(e2) = force_remove_dir(&dir.path) {
-            let freed = dir
-                .size
-                .saturating_sub(left_behind(&dir.path, dir.id, dir.size));
+            let left = left_behind(&dir.path, dir.id, dir.size, &dir.linked);
+            let freed = dir.size.saturating_sub(left);
             outcome.tally(dir.kind).bytes += freed;
             let note = if freed > 0 {
                 format!(" (partly removed: {} went)", format_size(freed))
@@ -1850,26 +2087,184 @@ fn remove_build_dir(dir: &BuildDir, start: &Path, outcome: &mut Outcome) {
     tally.bytes += dir.size;
 }
 
+// Removes a build folder told by Cargo's files, if they still tell it: one entry after another, as
+// long as it is the same folder and no program uses it, and those files last. So what an
+// interrupted run leaves is told by the next one.
+fn remove_told(dir: &BuildDir, start: &Path, uses: &guards::Uses, outcome: &mut Outcome) {
+    let CargoMade::Whole(lock) = guards::cargo_made(&dir.path) else {
+        outcome.skip(&dir.path);
+        return;
+    };
+    let same_dir = |meta: &fs::Metadata| meta.is_dir() && file_id(meta) == dir.id;
+    let last = guards::told_by(&dir.path, &lock);
+    // Asked again, here and before each entry: a build may have made a keypair since the scan
+    let listed = guards::keypairs_in(&dir.path).and_then(|keypairs| {
+        let stays = guards::with_tags(&dir.path, keypairs);
+        Ok((entries_beside(&dir.path, &last, &stays)?, stays))
+    });
+    let (entries, stays) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            outcome.fail(&dir.path, e);
+            return;
+        }
+    };
+    let mut failed = None;
+    // Each entry can take minutes: the folder can be another by the next, or in use
+    let go_on = |outcome: &mut Outcome| {
+        unused(dir, uses, outcome) && recheck(&dir.path, start, same_dir, outcome)
+    };
+    let (mut done, mut begun) = (true, false);
+    for path in &entries {
+        if !go_on(outcome) {
+            done = false;
+            break;
+        }
+        if !guards::keypairs_in(path).is_ok_and(|new| new.is_empty()) {
+            outcome.skip(&dir.path);
+            done = false;
+            break;
+        }
+        begun = true;
+        if let Err(e) = remove_entry(path, dir, start, uses) {
+            failed.get_or_insert(format!("{}: {e}", path.display()));
+        }
+    }
+    // Cargo's files go only from a folder they still tell, with nothing else left in it
+    if done && failed.is_none() {
+        done = go_on(outcome);
+        let told = || guards::cargo_made(&dir.path) == CargoMade::Whole(lock.clone());
+        let left = || entries_beside(&dir.path, &last, &stays);
+        if done && !(told() && left().is_ok_and(|left| left.is_empty())) {
+            outcome.skip(&dir.path);
+            done = false;
+        }
+        if done {
+            let tag = guards::tag_text(&dir.path);
+            let holds = |path: &Path| stays.iter().any(|stay| stay.starts_with(path));
+            failed = last
+                .iter()
+                .chain([&dir.path])
+                .filter(|path| !holds(path))
+                .map(|path| remove_empty(path).map_err(|e| format!("{}: {e}", path.display())))
+                .find_map(Result::err);
+            // A folder that is still there: a later build in it is to be told
+            if let (Some(_), Ok(tag)) = (&failed, tag)
+                && fs::symlink_metadata(&dir.path).is_ok_and(|meta| same_dir(&meta))
+            {
+                guards::put_tag(&dir.path, &tag);
+            }
+        }
+    }
+    let whole = done && failed.is_none();
+    let left = if whole {
+        0
+    } else if !begun || fs::symlink_metadata(&dir.path).is_err() {
+        // Nothing went, or someone moved the folder or removed it: that is not mclean's to count
+        dir.size
+    } else {
+        let staying = guards::staying(&dir.path, &stays);
+        left_behind(&dir.path, dir.id, dir.size, &dir.linked).saturating_sub(staying)
+    };
+    let freed = dir.size.saturating_sub(left);
+    let tally = outcome.tally(dir.kind);
+    tally.count += u32::from(whole);
+    tally.bytes += freed;
+    if let Some(e) = failed {
+        outcome.fail(&dir.path, e);
+    } else if !whole && freed > 0 {
+        out!("  partly removed: {} went", format_size(freed));
+    }
+}
+
+// What a folder holds but the paths in last and those that stay, whose folders are looked into
+fn entries_beside(folder: &Path, last: &[PathBuf], stays: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !last.contains(&path) && !stays.iter().any(|stay| stay.starts_with(&path)) {
+            found.push(path);
+        } else if entry.file_type()?.is_dir() {
+            found.extend(entries_beside(&path, last, stays)?);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+// Removes a file, a link or a folder with all in it, never what a link points to. One that is gone
+// already is no error. It is in the build folder dir, which must be the planned one, reached
+// through real folders, right before each removal: a link put there would lead out of it. An
+// entry that could not be removed at once is tried again only if no program uses the folder by now
+// and, in one told by Cargo's files, no keypair came into the entry.
+fn remove_entry(
+    path: &Path,
+    dir: &BuildDir,
+    start: &Path,
+    uses: &guards::Uses,
+) -> Result<(), String> {
+    let id = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| file_id(&meta));
+    let found = match fs::symlink_metadata(path) {
+        Ok(meta) => file_id(&meta),
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let reached = || id(&dir.path) == Some(dir.id) && real_parents(path, start);
+    if !reached() {
+        return Err("a folder above it changed".to_string());
+    }
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).or_else(|e| {
+            // That removal can take minutes, and the path may name something else by now; or a
+            // build started that writes to it, which can be why it failed
+            let quiet = matches!(uses.of(dir.kind, &dir.path, uses.recent), Ok(None))
+                && (!dir.told || guards::keypairs_in(path).is_ok_and(|new| new.is_empty()));
+            if quiet && id(path) == Some(found) && reached() {
+                force_remove_dir(path).map_err(|e| e.to_string())
+            } else {
+                Err(e.to_string())
+            }
+        }),
+        Ok(_) => fs::remove_file(path).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match removed {
+        Err(e) if fs::symlink_metadata(path).is_ok() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+// Removes a file, or a folder if nothing is in it
+fn remove_empty(path: &Path) -> io::Result<()> {
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if gone(&e) => Ok(()),
+        removed => removed,
+    }
+}
+
 // Removes what a target holds beside its keypairs
-fn remove_beside_keypairs(dir: &BuildDir, contents: &guards::Contents, outcome: &mut Outcome) {
+fn remove_beside_keypairs(
+    dir: &BuildDir,
+    start: &Path,
+    uses: &guards::Uses,
+    contents: &guards::Contents,
+    outcome: &mut Outcome,
+) {
     let mut failed = None;
     for path in &contents.going {
-        // Never through a symlink: what it points to stays
-        let removed = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)
-                .or_else(|_| force_remove_dir(path))
-                .map_err(|e| e.to_string()),
-            Ok(_) => fs::remove_file(path).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = removed
-            && fs::symlink_metadata(path).is_ok()
-        {
+        if let Err(e) = remove_entry(path, dir, start, uses) {
             failed.get_or_insert(format!("{}: {e}", path.display()));
         }
     }
     let left = if failed.is_some() {
-        left_behind(&dir.path, dir.id, dir.size).saturating_sub(contents.staying(&dir.path))
+        left_behind(&dir.path, dir.id, dir.size, &dir.linked)
+            .saturating_sub(contents.staying(&dir.path))
     } else {
         0
     };
@@ -1882,29 +2277,34 @@ fn remove_beside_keypairs(dir: &BuildDir, contents: &guards::Contents, outcome: 
 }
 
 // After a failed removal: what is left of the folder at path (device and inode id, size bytes when
-// planned), counted as the scan counted it. A path that is gone left nothing; anything that cannot
-// be checked claims nothing went.
-fn left_behind(path: &Path, id: (u64, u64), size: u64) -> u64 {
+// planned, with those of the linked files), counted as the scan counted it. A path that is gone left
+// nothing; anything that cannot be checked claims nothing went.
+fn left_behind(path: &Path, id: (u64, u64), size: u64, linked: &HashSet<(u64, u64)>) -> u64 {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && file_id(&meta) == id => meta,
         Err(e) if gone(&e) => return 0,
         _ => return size,
     };
     let mut warnings = 0;
-    tree_bytes(path, &meta, &mut warnings).unwrap_or(size)
+    tree_bytes(path, &meta, linked, &mut warnings).unwrap_or(size)
 }
 
 // A folder's allocated bytes with everything in it, meta its lstat: a hard-linked file counts only
-// if all its links are inside. None if another volume is mounted inside it.
-fn tree_bytes(path: &Path, meta: &fs::Metadata, warnings: &mut u32) -> Option<u64> {
+// if all its links are inside or it is in linked. None if another volume is mounted inside it.
+fn tree_bytes(
+    path: &Path,
+    meta: &fs::Metadata,
+    linked: &HashSet<(u64, u64)>,
+    warnings: &mut u32,
+) -> Option<u64> {
     let mut shared = SharedInodes::new();
     let contents = dir_size(path, meta.dev(), Owner::Dir(0), &mut shared, warnings)?;
-    let linked: u64 = shared
-        .values()
-        .filter(|file| file.links_seen >= file.links)
-        .map(|file| file.bytes)
+    let shared: u64 = shared
+        .iter()
+        .filter(|(id, file)| file.links_seen >= file.links || linked.contains(id))
+        .map(|(_, file)| file.bytes)
         .sum();
-    Some(disk_bytes(meta) + contents + linked)
+    Some(disk_bytes(meta) + contents + shared)
 }
 
 // Removes one file of a folder that stays and counts it in tally. Whether it went.
@@ -2626,7 +3026,8 @@ mod tests {
     // A folder in no project, and in none with programs' data
     const OURS: Place = Place {
         in_project: false,
-        ours: true,
+        goes: Goes::All,
+        builds: Builds::Below,
     };
 
     // A fixed cut-off in whole seconds (14 Nov 2023), so mtimes compare exactly on any filesystem
@@ -3606,14 +4007,21 @@ mod tests {
             ..Plan::default()
         };
 
-        plan_build_dir(Kind::Target, target.clone(), &meta, dev + 1, &mut plan);
+        plan_build_dir(
+            Kind::Target,
+            target.clone(),
+            &meta,
+            false,
+            dev + 1,
+            &mut plan,
+        );
 
         assert!(plan.dirs.is_empty(), "it was planned");
         assert!(plan.shared.is_empty(), "its links were counted");
         assert_eq!(plan.warnings, 1);
 
         // The next one takes the place in the list, and its links count once
-        plan_build_dir(Kind::Target, target.clone(), &meta, dev, &mut plan);
+        plan_build_dir(Kind::Target, target.clone(), &meta, false, dev, &mut plan);
         settle_shared(&mut plan);
 
         assert_eq!(plan.dirs.len(), 1);
@@ -4626,6 +5034,21 @@ com.apple.TimeMachine.2026-10-31-150200.local
         fs::remove_dir_all(root).unwrap();
     }
 
+    pub(crate) const CARGO_TAG: &str = "\
+Signature: 8a477f597d28d172789f06886806bc55
+# This file is a cache directory tag created by cargo.
+# For information about cache directory tags see https://bford.info/cachedir/
+";
+
+    // A folder as Cargo makes one for a build
+    pub(crate) fn put_cargo(dir: &Path) {
+        let now = SystemTime::now();
+        put(&dir.join(".rustc_info.json"), 10, now);
+        fs::write(dir.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        put(&dir.join("debug/.cargo-lock"), 0, now);
+        put(&dir.join("debug/deps/x"), 5000, now);
+    }
+
     // The build folders a plan removes, sorted
     fn removed(plan: &Plan) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = plan.dirs.iter().map(|dir| dir.path.clone()).collect();
@@ -4794,6 +5217,8 @@ com.apple.TimeMachine.2026-10-31-150200.local
         for project in left_alone.iter().chain(&scanned) {
             put_project(&root.join(project));
         }
+        // A temporary folder is no build folder itself
+        put_cargo(&root.join("private/var/tmp"));
         let scan = |start: &Path, modules: Modules| {
             let avoid = Avoid {
                 system: guards::System::below(&root),
@@ -5070,6 +5495,1365 @@ com.apple.TimeMachine.2026-10-31-150200.local
     }
 
     #[test]
+    fn a_build_folder_cargo_made_is_found_by_any_name() {
+        let root = fs::canonicalize(scratch("told")).unwrap();
+        let home = root.join("me");
+        let now = SystemTime::now();
+        let found = [
+            "w/build",
+            "w/app/out dir",
+            "w/app/a*b",
+            "w/app/[x]",
+            "w/app/:out",
+            "w/app/-n",
+            "w/app/сборка",
+            "w/app/.build",
+            "w/app/.claude/worktrees/one/tgt",
+            "w/target",
+            "w/logs/build",
+            "clone/out",
+        ];
+        for folder in found {
+            put_cargo(&home.join(folder));
+        }
+        // One in it goes with it, and so does a project
+        put_cargo(&home.join("w/build/tmp/inner"));
+        put(&home.join("w/build/tmp/js/package.json"), 10, now);
+        put(&home.join("w/build/tmp/js/node_modules/x"), 10, now);
+        // What the scan passes by stays, whatever is in it
+        let never = [
+            "",
+            "w/repo/.git/out",
+            "lib/node_modules/tool/out",
+            "Editor.app/Contents/out",
+            "w/.mclean-removing-1-0/out",
+            "go/pkg/mod/m@v1/out",
+            "Library/x/out",
+            ".config/x/out",
+            "Applications/x/out",
+            "w/logs/devnet/out",
+        ];
+        for folder in never {
+            put_cargo(&home.join(folder));
+        }
+        put(&home.join("Editor.app/Contents/Info.plist"), 10, now);
+        guards::tests::put_repository(&home.join("clone"), &["src/x"]);
+        let mut expected = found.map(|folder| home.join(folder)).to_vec();
+        expected.sort();
+        let scan = |start: &Path, modules: Modules| {
+            plan_cleanup(start, cutoff(), modules, Avoid::new(Some(&home)))
+        };
+        for modules in [Modules::Remove, Modules::Keep] {
+            for start in [&root, &home] {
+                let plan = scan(start, modules);
+                assert_eq!(removed(&plan), expected);
+                assert!(plan.dirs.iter().all(|dir| dir.kind == Kind::Target));
+                for dir in &plan.dirs {
+                    assert_eq!(dir.size, du(&dir.path), "{}", dir.path.display());
+                }
+                assert_eq!((plan.kept.len(), plan.warnings), (0, 0));
+            }
+            // A build ran in the home folder: what is in a project there is told all the same
+            let plan = scan(&home.join("w"), modules);
+            assert!(removed(&plan).contains(&home.join("w/build")));
+            // The start itself is no build folder, and what is in it can be a part of a build
+            for start in ["w/build", "w/build/tmp", "w/build/tmp/inner"] {
+                let plan = scan(&home.join(start), modules);
+                assert!(plan.dirs.iter().all(|dir| dir.kind == Kind::NodeModules));
+                assert!(plan.kept.is_empty(), "{start}");
+            }
+        }
+        // All of each goes, and nothing beside it
+        let before = listing(&root);
+        let plan = scan(&root, Modules::Keep);
+        let outcome = execute(&plan);
+        let bytes = plan.dirs.iter().map(|dir| dir.size).sum();
+        assert_eq!(counts(&outcome.target_dirs), (found.len() as u32, bytes));
+        assert!(outcome.failures.is_empty() && outcome.skipped == 0);
+        let left: Vec<PathBuf> = before
+            .into_iter()
+            .filter(|path| !expected.iter().any(|folder| path.starts_with(folder)))
+            .collect();
+        assert_eq!(listing(&root), left);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_build_folder_that_holds_something_else_stays_whole() {
+        let root = scratch("told-shared");
+        let now = SystemTime::now();
+        let shared = root.join("shared");
+        put_cargo(&shared);
+        put(&shared.join("notes/x"), 10, now);
+        // What 2.7.0's rules would find in it stays as well
+        put(&shared.join("notes/js/package.json"), 10, now);
+        put(&shared.join("notes/js/node_modules/x"), 10, now);
+        put(&shared.join("tmp/rs/Cargo.toml"), 10, now);
+        put(&shared.join("tmp/rs/target/x"), 10, now);
+        put_cargo(&shared.join("tmp/inner"));
+        // By its name beside a Cargo.toml it goes, whatever is in it
+        put(&root.join("app/Cargo.toml"), 10, now);
+        put_cargo(&root.join("app/target"));
+        put(&root.join("app/target/notes/x"), 10, now);
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert_eq!(removed(&plan), [root.join("app/target")]);
+            let kept = format!("Keep target: {}: it also holds notes", shared.display());
+            assert_eq!(plan.kept, [kept]);
+            assert_eq!((plan.in_use, plan.warnings, plan.kept_modules), (0, 0, 0));
+        }
+        put(&shared.join("README.md"), 10, now);
+        put(&shared.join("x.txt"), 10, now);
+        let plan = scan(&root);
+        let kept = format!(
+            "Keep target: {}: it also holds README.md and 2 more",
+            shared.display()
+        );
+        assert_eq!(plan.kept, [kept]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn around_a_build_only_names_tell_a_build_folder() {
+        let root = scratch("told-around");
+        let now = SystemTime::now();
+        // A build ran in each, but it is a folder that was there, one without a lock, a project
+        // and a worktree: what is in them can be a part of that build
+        for folder in ["notes", "unlocked", "project", "worktree"] {
+            let folder = root.join(folder);
+            put_cargo(&folder);
+            put_cargo(&folder.join("deep/er/out"));
+            put(&folder.join("rs/Cargo.toml"), 10, now);
+            put(&folder.join("rs/target/x"), 10, now);
+        }
+        fs::remove_file(root.join("notes/CACHEDIR.TAG")).unwrap();
+        fs::remove_file(root.join("unlocked/debug/.cargo-lock")).unwrap();
+        put(&root.join("project/Cargo.toml"), 10, now);
+        put(&root.join("worktree/.git"), 10, now);
+        let all = ["notes", "project", "unlocked"];
+        let expected = all.map(|folder| root.join(folder).join("rs/target"));
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert_eq!(removed(&plan), expected);
+            // git cannot read that worktree
+            assert_eq!((plan.kept.len(), plan.warnings), (1, 1));
+            // Nor from inside
+            for start in ["notes", "notes/deep", "unlocked/deep/er"] {
+                let start = root.join(start);
+                let plan = plan_cleanup(&start, cutoff(), modules, Avoid::default());
+                let by_name = usize::from(start.ends_with("notes"));
+                assert_eq!(plan.dirs.len(), by_name, "{}", start.display());
+            }
+        }
+        // Without a trace of a build in it, a folder's own are found
+        put_cargo(&root.join("plain/elf"));
+        assert!(removed(&scan(&root)).contains(&root.join("plain/elf")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn where_coding_agents_work_only_rust_build_folders_go() {
+        let root = fs::canonicalize(scratch("agents")).unwrap();
+        let home = root.join("me");
+        let work = [
+            ".claude/worktrees/one",
+            ".claude-worktrees/one",
+            ".codex/worktrees/one/deep",
+            ".cursor/worktrees/one",
+            ".gemini/antigravity/brain/one/scratch",
+            ".gemini/antigravity-ide/worktrees/one",
+        ];
+        for place in work {
+            let place = home.join(place);
+            put_project(&place);
+            put_cargo(&place.join("out"));
+            put_project(&place.join("node_modules/tool"));
+            put_cargo(&place.join("node_modules/tool/out"));
+            put_cargo(&place.join("logs/devnet/out"));
+            put_cargo(&place.join(".next/out"));
+            put_project(&place.join("clone"));
+            guards::tests::put_repository(&place.join("clone"), &["src/x"]);
+        }
+        // The agents' own, a checkout too, and other programs'
+        let theirs = [
+            ".claude/plugins/tool",
+            ".claude/plugins/clone",
+            ".claude/skills/a",
+            ".codex/plugins/tool",
+            ".cursor/extensions/tool",
+            ".gemini/extensions/tool",
+            ".gemini/antigravity/brain/one",
+            ".gemini-old/antigravity/worktrees/one",
+            ".claude.bak/worktrees/one",
+            ".other/worktrees/one",
+        ];
+        for folder in theirs {
+            put_project(&home.join(folder));
+            put_cargo(&home.join(folder).join("out"));
+        }
+        guards::tests::put_repository(&home.join(".claude/plugins/clone"), &["src/x"]);
+        // A project's own worktrees are the project's
+        put_project(&home.join("w/.claude/worktrees/one"));
+        put_cargo(&home.join("w/.claude/worktrees/one/out"));
+
+        let rust = |places: &[&str]| -> Vec<PathBuf> {
+            let mut found: Vec<PathBuf> = places
+                .iter()
+                .flat_map(|place| {
+                    ["clone/target", "out", "target"].map(|dir| home.join(place).join(dir))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let scan = |start: &Path, modules: Modules| {
+            plan_cleanup(start, cutoff(), modules, Avoid::new(Some(&home)))
+        };
+        for modules in [Modules::Remove, Modules::Keep] {
+            // From the home folder or above it
+            for start in [&home, &root] {
+                let plan = scan(start, modules);
+                let (own, agents): (Vec<PathBuf>, Vec<PathBuf>) = removed(&plan)
+                    .into_iter()
+                    .partition(|dir| dir.starts_with(home.join("w")));
+                assert_eq!(agents, rust(&work));
+                let all = modules == Modules::Remove;
+                assert_eq!(own.len(), if all { 4 } else { 3 });
+                assert_eq!((plan.keys.len(), plan.logs.len()), (1, 1));
+                assert_eq!(plan.kept_modules, u32::from(!all));
+                assert!(plan.kept.is_empty(), "{:?}", plan.kept);
+                assert_eq!(plan.passed_homes, std::slice::from_ref(&home));
+                assert_eq!((&plan.data, &plan.held), (&None, &None));
+            }
+            // Among an agent's files: only below them, or from inside one down
+            for (start, places) in [
+                (".claude", &work[..1]),
+                (".claude/worktrees", &work[..1]),
+                (".claude/worktrees/one", &work[..1]),
+                (".claude-worktrees", &work[1..2]),
+                (".codex/worktrees/one", &work[2..3]),
+                (".cursor", &work[3..4]),
+                (".gemini", &work[4..]),
+                (".gemini/antigravity", &work[4..5]),
+                (".gemini/antigravity/brain/one", &work[4..5]),
+                (".gemini/antigravity/brain/one/scratch", &work[4..5]),
+                (".gemini/antigravity-ide", &work[5..]),
+            ] {
+                let plan = scan(&home.join(start), modules);
+                assert_eq!(removed(&plan), rust(places), "{start}");
+                assert_eq!((plan.keys.len(), plan.logs.len()), (0, 0), "{start}");
+                assert_eq!((plan.kept_modules, plan.kept.len()), (0, 0), "{start}");
+                let top = home.join(start.split('/').next().unwrap());
+                assert_eq!((&plan.data, &plan.held), (&Some(top), &None), "{start}");
+            }
+            // In a checkout there
+            let plan = scan(&home.join(work[0]).join("clone"), modules);
+            assert_eq!(removed(&plan), [home.join(work[0]).join("clone/target")]);
+            assert_eq!((plan.keys.len(), plan.logs.len()), (0, 0));
+            // Elsewhere among an agent's files nothing is scanned, and that is said
+            for start in [
+                ".claude/plugins",
+                ".claude/plugins/clone",
+                ".codex/plugins",
+                ".gemini/antigravity/brain/one/out",
+            ] {
+                let plan = scan(&home.join(start), modules);
+                assert!(plan.is_empty() && plan.kept.is_empty(), "{start}");
+                let top = home.join(start.split('/').next().unwrap());
+                let held = format!(
+                    "a coding agent keeps its programs and data in {}, and only its worktrees and scratch folders are cleaned",
+                    top.display()
+                );
+                assert_eq!((plan.held, plan.data), (Some(held), None), "{start}");
+            }
+            // Other programs' folders go by the rule for them
+            for start in [".gemini-old", ".claude.bak", ".other"] {
+                let plan = scan(&home.join(start), modules);
+                assert!(plan.is_empty() && plan.held.is_none(), "{start}");
+                assert_eq!(plan.data, Some(home.join(start)));
+            }
+        }
+        // An agent's folder is known by its name, without a place to work in too
+        fs::remove_dir_all(home.join(".claude/worktrees")).unwrap();
+        for start in [".claude", ".claude/plugins/clone"] {
+            let plan = scan(&home.join(start), Modules::Remove);
+            assert!(plan.is_empty() && plan.held.is_some(), "{start}");
+        }
+        // Never through a link
+        fs::rename(home.join(".cursor"), root.join("cursor")).unwrap();
+        link(&root.join("cursor"), &home.join(".cursor"));
+        let plan = scan(&home, Modules::Remove);
+        let linked = |dir: &PathBuf| dir.starts_with(home.join(".cursor"));
+        assert!(!removed(&plan).iter().any(linked));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_work_place_a_build_ran_in_is_searched_by_name_only() {
+        let root = fs::canonicalize(scratch("agents-around")).unwrap();
+        let home = root.join("me");
+        let place = home.join(".gemini/antigravity/brain/one/scratch");
+        put_cargo(&place);
+        put_cargo(&place.join("elf"));
+        put(&place.join("rs/Cargo.toml"), 10, SystemTime::now());
+        put(&place.join("rs/target/x"), 10, SystemTime::now());
+        for start in [&home, &home.join(".gemini"), &place] {
+            let avoid = Avoid::new(Some(&home));
+            let plan = plan_cleanup(start, cutoff(), Modules::Remove, avoid);
+            assert_eq!(removed(&plan), [place.join("rs/target")]);
+        }
+        // One that ran in the home folder is around none of them
+        put(&home.join(".rustc_info.json"), 10, SystemTime::now());
+        let other = home.join(".claude/worktrees/one/out");
+        put_cargo(&other);
+        for start in [&home, &home.join(".claude")] {
+            let avoid = Avoid::new(Some(&home));
+            let plan = plan_cleanup(start, cutoff(), Modules::Remove, avoid);
+            assert!(removed(&plan).contains(&other), "{}", start.display());
+        }
+        fs::remove_dir_all(&other).unwrap();
+        // It ran in the folder above the place
+        let above = place.parent().unwrap();
+        for file in [".rustc_info.json", "CACHEDIR.TAG"] {
+            fs::rename(place.join(file), above.join(file)).unwrap();
+        }
+        for start in [&home, &home.join(".gemini"), above, &place] {
+            let avoid = Avoid::new(Some(&home));
+            let plan = plan_cleanup(start, cutoff(), Modules::Remove, avoid);
+            assert_eq!(
+                removed(&plan),
+                [place.join("rs/target")],
+                "{}",
+                start.display()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_home_folder_where_an_agent_works_is_still_where_it_works() {
+        let root = fs::canonicalize(scratch("agents-home")).unwrap();
+        let outer = root.join("outer");
+        let inner = outer.join(".claude/worktrees/w/home");
+        put_project(&inner.join("w"));
+        put_cargo(&inner.join("w/out"));
+        // What programs keep in that home folder is theirs all the same
+        let theirs = [".tool", ".claude/plugins", "Library", "Applications"];
+        for dir in theirs {
+            put_project(&inner.join(dir).join("x"));
+        }
+        let plan = |home: &PathBuf, start: &Path| {
+            let mut avoid = Avoid::new(Some(home));
+            let id = |path: &Path| file_id(&fs::symlink_metadata(path).unwrap());
+            avoid.homes = [&inner, &outer]
+                .map(|home| (id(home), home.clone()))
+                .to_vec();
+            plan_cleanup(start, cutoff(), Modules::Remove, avoid)
+        };
+        for home in [&inner, &outer] {
+            for start in [&inner.join("w"), &inner, &outer] {
+                let plan = plan(home, start);
+                let expected = [inner.join("w/out"), inner.join("w/target")];
+                assert_eq!(removed(&plan), expected, "{}", start.display());
+                assert_eq!((plan.keys.len(), plan.logs.len()), (0, 0));
+            }
+            // A checkout among them is the user's work, and an agent's: Rust build folders only
+            for dir in [".tool", "Library"] {
+                let checkout = inner.join(dir).join("src");
+                put_project(&checkout);
+                guards::tests::put_repository(&checkout, &["README"]);
+                let plan = plan(home, &inner.join(dir));
+                assert_eq!(removed(&plan), [checkout.join("target")], "{dir}");
+                assert_eq!((plan.keys.len(), plan.logs.len()), (0, 0));
+                fs::remove_dir_all(&checkout).unwrap();
+            }
+            // What is said not to be scanned is what the nearest agent keeps
+            let place = inner.join(".claude/worktrees/z");
+            put_project(&place);
+            let agents = plan(home, &inner.join(".claude"));
+            assert_eq!(removed(&agents), [place.join("target")]);
+            assert_eq!(agents.data, Some(inner.join(".claude")));
+            fs::remove_dir_all(&place).unwrap();
+            for dir in theirs {
+                let plan = plan(home, &inner.join(dir));
+                assert!(plan.is_empty(), "{dir}: {:?}", removed(&plan));
+                let held = [".claude/plugins", "Applications"].contains(&dir);
+                assert_eq!(plan.held.is_some(), held, "{dir}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // An Avoid whose question about programs runs act with the number of the question, from 1, and
+    // gets lsof's lines from it. No answer is used twice.
+    fn avoid_doing(act: impl Fn(u32) -> String + 'static) -> Avoid {
+        let asked = Cell::new(0);
+        let mut uses = guards::Uses::asking(None, move || {
+            asked.set(asked.get() + 1);
+            Ok((String::new(), act(asked.get())))
+        });
+        uses.recent = Duration::ZERO;
+        Avoid {
+            uses,
+            ..Avoid::default()
+        }
+    }
+
+    // The folder of put_cargo with more in it, for removals entry by entry: debug/b, debug/deps,
+    // release, then Cargo's files
+    fn put_told(root: &Path) -> PathBuf {
+        let folder = root.join("w/out");
+        put_cargo(&folder);
+        put(&folder.join("debug/b"), 9000, SystemTime::now());
+        put(&folder.join("release/c"), 9000, SystemTime::now());
+        folder
+    }
+
+    #[test]
+    fn a_told_build_folder_goes_as_long_as_no_program_uses_it() {
+        let root = fs::canonicalize(scratch("told-in-use")).unwrap();
+        let folder = put_told(&root);
+        let all = listing(&folder);
+        // In use when scanned
+        let busy = cargo_in(70, &folder);
+        let kept = format!(
+            "Keep target: {}: in use by cargo (pid 70)",
+            folder.display()
+        );
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(
+                &root,
+                cutoff(),
+                modules,
+                avoid_asking(vec![Ok(busy.clone())]),
+            );
+            assert!(plan.dirs.is_empty());
+            assert_eq!((&plan.kept[..], plan.in_use), (&[kept.clone()][..], 1));
+        }
+        // From the question before the removal, each entry or Cargo's files on: what is left is
+        // still told by Cargo's files, and goes with the next run
+        let size = du(&folder);
+        for from in 2..=6 {
+            let busy = busy.clone();
+            let avoid = avoid_doing(move |n| {
+                if n < from {
+                    String::new()
+                } else {
+                    busy.clone()
+                }
+            });
+            let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+            assert_eq!(plan.dirs[0].size, size);
+            let outcome = execute(&plan);
+            assert_eq!((outcome.in_use, outcome.skipped), (1, 0), "{from}");
+            assert!(outcome.failures.is_empty());
+            let left = du(&folder);
+            assert_eq!(counts(&outcome.target_dirs), (0, size - left), "{from}");
+            assert_eq!(left == size, from <= 3, "{from}");
+            assert_eq!(listing(&folder) == all, from <= 3, "{from}");
+            let told = guards::cargo_made(&folder);
+            assert_eq!(told, CargoMade::Whole(folder.join("debug/.cargo-lock")));
+            assert_eq!(removed(&scan(&root)), std::slice::from_ref(&folder));
+            put_told(&root);
+        }
+        // Used by nobody to the end
+        let plan = plan_cleanup(
+            &root,
+            cutoff(),
+            Modules::Keep,
+            avoid_doing(|_| String::new()),
+        );
+        let outcome = execute(&plan);
+        assert_eq!(counts(&outcome.target_dirs), (1, size));
+        assert_eq!(listing(&root), [root.join("w")]);
+        // Nobody can tell at the removal
+        put_told(&root);
+        let answers = vec![Ok(String::new()), Err("lsof failed".to_string())];
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid_asking(answers));
+        let outcome = execute(&plan);
+        assert_eq!((outcome.warnings, outcome.target_dirs.count), (1, 0));
+        assert_eq!(listing(&folder), all);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folder_that_changed_is_skipped() {
+        let root = fs::canonicalize(scratch("told-changed")).unwrap();
+        let aside = root.join("aside");
+        fs::create_dir(&aside).unwrap();
+        let folder = put_told(&root);
+        let size = du(&folder);
+        // What happens at the question of this number, whether something went, and what must stay
+        type Change = fn(&Path, &Path);
+        let note: Change = |folder, _| put(&folder.join("note"), 10, SystemTime::now());
+        let checkout: Change = |folder, _| fs::create_dir(folder.join(".git")).unwrap();
+        let untagged: Change = |folder, _| fs::remove_file(folder.join("CACHEDIR.TAG")).unwrap();
+        let replaced: Change = |folder, aside| {
+            fs::rename(folder, aside.join("out")).unwrap();
+            put_cargo(folder);
+        };
+        let linked: Change = |folder, aside| {
+            fs::rename(folder, aside.join("out")).unwrap();
+            link(&aside.join("out"), folder);
+        };
+        let parent_linked: Change = |folder, aside| {
+            let parent = folder.parent().unwrap();
+            fs::rename(parent, aside.join("w")).unwrap();
+            link(&aside.join("w"), parent);
+        };
+        for (change, stays) in [
+            (note, "w/out/note"),
+            (checkout, "w/out/.git"),
+            (untagged, "w/out/.rustc_info.json"),
+            (replaced, "w/out/debug/deps/x"),
+            (linked, "aside/out/debug/.cargo-lock"),
+            (parent_linked, "aside/w/out/debug/.cargo-lock"),
+        ] {
+            // Before the removal, between two entries and before Cargo's files go
+            for at in [2, 4, 6] {
+                let (to, by) = (folder.clone(), aside.clone());
+                let avoid = avoid_doing(move |n| {
+                    if n == at {
+                        change(&to, &by);
+                    }
+                    String::new()
+                });
+                let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+                assert_eq!(plan.dirs.len(), 1);
+                let outcome = execute(&plan);
+                assert_eq!((outcome.skipped, outcome.in_use), (1, 0), "{stays} {at}");
+                assert_eq!(outcome.target_dirs.count, 0, "{stays} {at}");
+                assert!(outcome.failures.is_empty(), "{stays} {at}");
+                assert!(root.join(stays).exists(), "{stays} {at}");
+                if at == 2 {
+                    assert_eq!(outcome.target_dirs.bytes, 0, "{stays}");
+                    let first = [folder.join("release/c"), aside.join("out/release/c")];
+                    let whole = first.iter().any(|path| path.exists());
+                    assert!(whole || stays.starts_with("w/out/debug"), "{stays}");
+                }
+                assert!(outcome.target_dirs.bytes < size);
+                for path in [&root.join("w"), &aside.join("w"), &aside.join("out")] {
+                    if path.is_symlink() {
+                        fs::remove_file(path).unwrap();
+                    } else if path.exists() {
+                        fs::remove_dir_all(path).unwrap();
+                    }
+                }
+                put_told(&root);
+            }
+        }
+        // A build writes between the last entry and Cargo's files: they stay, all of them
+        let to = folder.clone();
+        let avoid = avoid_doing(move |n| {
+            if n == 6 {
+                put(&to.join("debug/late"), 10, SystemTime::now());
+            }
+            String::new()
+        });
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+        let outcome = execute(&plan);
+        assert_eq!((outcome.skipped, outcome.target_dirs.count), (1, 0));
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        let kept = [
+            "CACHEDIR.TAG",
+            ".rustc_info.json",
+            "debug",
+            "debug/.cargo-lock",
+            "debug/late",
+        ];
+        let mut kept = kept.map(|path| folder.join(path));
+        kept.sort();
+        assert_eq!(listing(&folder), kept);
+        put_told(&root);
+        // Gone meanwhile: nothing is counted
+        let plan = scan(&root);
+        fs::remove_dir_all(&folder).unwrap();
+        let outcome = execute(&plan);
+        assert_eq!((outcome.skipped, outcome.removed_bytes()), (1, 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_entry_goes_only_from_the_planned_folder() {
+        let root = scratch("entry");
+        let folder = put_told(&root);
+        let aside = root.join("aside");
+        fs::create_dir(&aside).unwrap();
+        let dir = scan(&root).dirs.remove(0);
+        let uses = Avoid::default().uses;
+        let entry = folder.join("debug/deps");
+        let changed = Err("a folder above it changed".to_string());
+        // Moved away, with a link to it in its place: the folder, one above it and one in it
+        for moved in [&folder, &root.join("w"), &folder.join("debug")] {
+            let to = aside.join("moved");
+            fs::rename(moved, &to).unwrap();
+            link(&to, moved);
+            assert_eq!(remove_entry(&entry, &dir, &root, &uses), changed);
+            fs::remove_file(moved).unwrap();
+            fs::rename(&to, moved).unwrap();
+            assert!(entry.join("x").exists(), "{}", moved.display());
+        }
+        // Another folder at its path
+        fs::rename(&folder, aside.join("out")).unwrap();
+        put_cargo(&folder);
+        assert_eq!(remove_entry(&entry, &dir, &root, &uses), changed);
+        assert!(entry.join("x").exists());
+        fs::remove_dir_all(&folder).unwrap();
+        // Gone, then there again
+        assert_eq!(remove_entry(&entry, &dir, &root, &uses), Ok(()));
+        fs::rename(aside.join("out"), &folder).unwrap();
+        assert_eq!(remove_entry(&entry, &dir, &root, &uses), Ok(()));
+        assert!(!entry.exists() && folder.join("debug/b").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folders_links_stay_unfollowed() {
+        let root = scratch("told-links");
+        let folder = put_told(&root);
+        let outside = root.join("outside");
+        put_cargo(&outside.join("w"));
+        put(&outside.join("notes"), 10, SystemTime::now());
+        let before = listing(&outside);
+        let links = ["debug/link", "release/deps", "debug/deps/up"];
+        for at in links {
+            link(&outside, &folder.join(at));
+        }
+        // The folder of the lock is a link by the time one of the entries goes
+        for at in 3..=6 {
+            let (to, by) = (folder.clone(), outside.clone());
+            let avoid = avoid_doing(move |n| {
+                if n == at {
+                    fs::rename(to.join("debug"), to.join("release-old")).unwrap();
+                    link(&by.join("w/debug"), &to.join("debug"));
+                }
+                String::new()
+            });
+            let plan = plan_cleanup(&root.join("w"), cutoff(), Modules::Remove, avoid);
+            let outcome = execute(&plan);
+            assert_eq!(outcome.target_dirs.count, 0, "{at}");
+            assert_eq!(listing(&outside), before, "{at}");
+            fs::remove_dir_all(&folder).unwrap();
+            put_told(&root);
+            for at in links {
+                link(&outside, &folder.join(at));
+            }
+        }
+        // The folder of the lock is a link by the time Cargo's files go
+        let (to, by) = (folder.clone(), outside.clone());
+        let avoid = avoid_doing(move |n| {
+            if n == 7 {
+                fs::rename(to.join("debug"), to.join("release-old")).unwrap();
+                link(&by.join("w/debug"), &to.join("debug"));
+            }
+            String::new()
+        });
+        let plan = plan_cleanup(&root.join("w"), cutoff(), Modules::Remove, avoid);
+        let outcome = execute(&plan);
+        assert_eq!((outcome.skipped, outcome.target_dirs.count), (1, 0));
+        assert_eq!(listing(&outside), before);
+        assert!(folder.join("CACHEDIR.TAG").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folder_keeps_its_keypairs_and_tracked_files() {
+        let root = fs::canonicalize(scratch("told-kept")).unwrap();
+        let now = SystemTime::now();
+        let folder = put_told(&root);
+        let keypair = folder.join("deploy/program-keypair.json");
+        put(&keypair, 200, now);
+        put(&folder.join("deploy/program.so"), 9000, now);
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert_eq!(removed(&plan), std::slice::from_ref(&folder));
+            let kept = format!(
+                "Keep 1 Solana program keypair(s) in {}: no build makes the same one again",
+                folder.join("deploy").display()
+            );
+            assert_eq!(plan.kept, [kept]);
+            let staying = guards::staying(&folder, &[keypair.clone(), folder.join("CACHEDIR.TAG")]);
+            assert_eq!(plan.dirs[0].size, du(&folder) - staying);
+            let outcome = execute(&plan);
+            assert_eq!(counts(&outcome.target_dirs), (1, plan.dirs[0].size));
+            let tag = folder.join("CACHEDIR.TAG");
+            assert_eq!(
+                listing(&folder),
+                [tag, folder.join("deploy"), keypair.clone()]
+            );
+            assert!(outcome.failures.is_empty() && outcome.skipped == 0);
+            put_told(&root);
+            put(&folder.join("deploy/program.so"), 9000, now);
+        }
+        // One a build made since the scan, while the removals run
+        fs::remove_file(&keypair).unwrap();
+        let made = keypair.clone();
+        let avoid = avoid_doing(move |n| {
+            if n == 2 {
+                put(&made, 200, SystemTime::now());
+            }
+            String::new()
+        });
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+        assert!(plan.kept.is_empty());
+        assert_eq!(execute(&plan).target_dirs.count, 1);
+        let tag = folder.join("CACHEDIR.TAG");
+        assert_eq!(listing(&folder), [tag, folder.join("deploy"), keypair]);
+
+        // Files git tracks in it
+        fs::remove_dir_all(&folder).unwrap();
+        let folder = root.join("w/:out");
+        put_cargo(&folder);
+        guards::tests::put_repository(&root.join("w"), &[":out/debug/deps/x"]);
+        let plan = scan(&root);
+        let kept = format!("Keep target: {}: git tracks 1 file in it", folder.display());
+        assert_eq!((plan.dirs.len(), &plan.kept[..]), (0, &[kept][..]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folder_keeps_the_keypairs_of_all_in_it() {
+        let root = fs::canonicalize(scratch("told-keypairs")).unwrap();
+        let now = SystemTime::now();
+        let folder = put_told(&root);
+        let fill = || {
+            // Another build folder in it, and a project with its own, both of a Solana program
+            put_cargo(&folder.join("solana"));
+            put(&folder.join("solana/deploy/a.so"), 9000, now);
+            put(&folder.join("tmp/prog/Cargo.toml"), 10, now);
+            put(&folder.join("tmp/prog/target/debug/x"), 9000, now);
+        };
+        fill();
+        let keypairs = [
+            folder.join("solana/deploy/a-keypair.json"),
+            folder.join("solana/deploy/b-keypair.json"),
+            folder.join("tmp/prog/target/deploy/c-keypair.json"),
+        ];
+        for keypair in &keypairs {
+            put(keypair, 200, now);
+        }
+        // Not one: no deploy folder's
+        put(&folder.join("tmp/d-keypair.json"), 200, now);
+        let mut left: Vec<PathBuf> = keypairs.to_vec();
+        for path in [
+            "solana",
+            "solana/deploy",
+            "tmp",
+            "tmp/prog",
+            "tmp/prog/target",
+        ] {
+            left.push(folder.join(path));
+        }
+        left.push(folder.join("tmp/prog/target/deploy"));
+        left.push(folder.join("CACHEDIR.TAG"));
+        left.push(folder.join("solana/CACHEDIR.TAG"));
+        left.sort();
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert_eq!(removed(&plan), std::slice::from_ref(&folder));
+            let keep = |count: u32, deploy: &str| {
+                format!(
+                    "Keep {count} Solana program keypair(s) in {}: no build makes the same one again",
+                    folder.join(deploy).display()
+                )
+            };
+            let kept = [keep(2, "solana/deploy"), keep(1, "tmp/prog/target/deploy")];
+            assert_eq!(plan.kept, kept);
+            let before = du(&folder);
+            let outcome = execute(&plan);
+            assert_eq!(listing(&folder), left);
+            assert!(outcome.failures.is_empty() && outcome.skipped == 0);
+            let freed = before - du(&folder);
+            assert_eq!(counts(&outcome.target_dirs), (1, freed));
+            assert_eq!(plan.dirs[0].size, freed);
+            // Nothing more to plan, until a build runs in it again: then it is told once more
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert!(plan.is_empty(), "{:?}", removed(&plan));
+            // As Cargo builds in a folder that is there: with no new tag. Also in the outer one alone.
+            for file in [".rustc_info.json", "debug/.cargo-lock"] {
+                put(&folder.join(file), 10, now);
+            }
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert_eq!(removed(&plan), std::slice::from_ref(&folder));
+            assert_eq!(plan.kept, kept);
+            put_told(&root);
+            fill();
+        }
+        // One made after the folder was listed, before the entry with it goes: it stays, and the
+        // next run keeps it by the rule
+        for keypair in &keypairs {
+            fs::remove_file(keypair).unwrap();
+        }
+        for at in 3..=7 {
+            let made = keypairs[0].clone();
+            let avoid = avoid_doing(move |n| {
+                if n == at {
+                    put(&made, 200, SystemTime::now());
+                }
+                String::new()
+            });
+            let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+            let outcome = execute(&plan);
+            assert!(keypairs[0].exists(), "{at}");
+            assert!(outcome.failures.is_empty(), "{at}: {:?}", outcome.failures);
+            assert_eq!((outcome.skipped, outcome.target_dirs.count), (1, 0), "{at}");
+            assert_eq!(removed(&scan(&root)), std::slice::from_ref(&folder), "{at}");
+            fs::remove_file(&keypairs[0]).unwrap();
+            put_told(&root);
+            fill();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_in_a_told_build_folder_keeps_it() {
+        let root = scratch("told-project");
+        let now = SystemTime::now();
+        let folder = put_told(&root);
+        // Built into its own folder, so with a lock one folder down
+        put(&folder.join("gen/debug/.cargo-lock"), 0, now);
+        put(&folder.join("gen/src/main.rs"), 10, now);
+        put(&folder.join("gen/Cargo.toml"), 10, now);
+        // Notes someone built beside
+        put_cargo(&folder.join("r5"));
+        put(&folder.join("r5/NOTES.md"), 10, now);
+        for modules in [Modules::Remove, Modules::Keep] {
+            let plan = plan_cleanup(&root, cutoff(), modules, Avoid::default());
+            assert!(plan.dirs.is_empty());
+            let kept = format!(
+                "Keep target: {}: it also holds gen and 1 more",
+                folder.display()
+            );
+            assert_eq!(plan.kept, [kept]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_someone_else_does_to_a_told_build_folder_is_not_counted() {
+        let root = fs::canonicalize(scratch("told-count")).unwrap();
+        let folder = put_told(&root);
+        let aside = root.join("aside");
+        type Change = fn(&Path, &Path);
+        let moved: Change = |folder, aside| fs::rename(folder, aside).unwrap();
+        let removed_all: Change = |folder, _| fs::remove_dir_all(folder).unwrap();
+        for change in [moved, removed_all] {
+            for at in 3..=6 {
+                let (to, by) = (folder.clone(), aside.clone());
+                let avoid = avoid_doing(move |n| {
+                    if n == at {
+                        change(&to, &by);
+                    }
+                    String::new()
+                });
+                let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+                let outcome = execute(&plan);
+                assert_eq!((outcome.skipped, outcome.removed_bytes()), (1, 0), "{at}");
+                assert!(outcome.failures.is_empty(), "{at}");
+                let _ = fs::remove_dir_all(&aside);
+                put_told(&root);
+            }
+        }
+        // Nor a part of it, if it is used before anything went
+        let (to, busy) = (folder.clone(), cargo_in(70, &folder));
+        let avoid = avoid_doing(move |n| {
+            if n < 3 {
+                return String::new();
+            }
+            let _ = fs::remove_dir_all(to.join("release"));
+            busy.clone()
+        });
+        let outcome = execute(&plan_cleanup(&root, cutoff(), Modules::Remove, avoid));
+        assert_eq!((outcome.in_use, outcome.removed_bytes()), (1, 0));
+        assert!(folder.join("debug/b").exists() && !folder.join("release").exists());
+        put_told(&root);
+        // A part of it that is gone by its turn is no failure
+        let to = folder.clone();
+        let avoid = avoid_doing(move |n| {
+            if n == 3 {
+                fs::remove_dir_all(to.join("debug/deps")).unwrap();
+            }
+            String::new()
+        });
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+        let outcome = execute(&plan);
+        assert_eq!((outcome.target_dirs.count, outcome.failures.len()), (1, 0));
+        assert!(!folder.exists());
+        // Two folders with one file, in use before anything went: nothing did
+        put_told(&root);
+        let two = root.join("w/two");
+        put_cargo(&two);
+        fs::hard_link(folder.join("release/c"), two.join("debug/c")).unwrap();
+        let busy = format!("{}{}", cargo_in(70, &folder), cargo_in(71, &two));
+        let avoid = avoid_doing(move |n| if n < 3 { String::new() } else { busy.clone() });
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+        let before = listing(&root);
+        let outcome = execute(&plan);
+        assert_eq!((outcome.in_use, outcome.removed_bytes()), (2, 0));
+        assert_eq!(listing(&root), before);
+        // The deploy folder of a target told by its name, moved away with its keypairs meanwhile
+        put(&root.join("app/Cargo.toml"), 10, SystemTime::now());
+        let target = root.join("app/target");
+        put(&target.join("debug/x"), 9000, SystemTime::now());
+        put(&target.join("deploy/p.so"), 9000, SystemTime::now());
+        put(
+            &target.join("deploy/p-keypair.json"),
+            200,
+            SystemTime::now(),
+        );
+        let plan = scan(&root.join("app"));
+        let contents = guards::beside_keypairs(&target).unwrap().unwrap();
+        fs::rename(target.join("deploy"), root.join("app/saved")).unwrap();
+        let mut outcome = Outcome::default();
+        remove_beside_keypairs(
+            &plan.dirs[0],
+            &root.join("app"),
+            &plan.avoid.uses,
+            &contents,
+            &mut outcome,
+        );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(counts(&outcome.target_dirs), (1, plan.dirs[0].size));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // What came into a folder while it was removed, which is why the first try failed, is not
+    // removed by the second. Here a folder nobody can write to makes it fail.
+    #[test]
+    fn the_second_try_asks_again() {
+        let root = fs::canonicalize(scratch("second-try")).unwrap();
+        let now = SystemTime::now();
+        put(&root.join("app/Cargo.toml"), 10, now);
+        let (named, told) = (root.join("app/target"), root.join("w/out"));
+        for (folder, at) in [(&named, 3), (&told, 6)] {
+            for used in [false, true] {
+                put_told(&root);
+                put(&folder.join("release/stuck/x"), 9000, now);
+                chmod(&folder.join("release/stuck"), 0o555);
+                let new = if used {
+                    "release/new"
+                } else {
+                    "deploy/a-keypair.json"
+                };
+                let new = match folder == &told {
+                    true => folder.join("release").join(new),
+                    false => folder.join(new),
+                };
+                let (made, busy) = (new.clone(), cargo_in(70, folder));
+                // Asked before the preview, each removal and, after the first try, the second
+                let avoid = avoid_doing(move |n| {
+                    if n != at {
+                        return String::new();
+                    }
+                    put(&made, 200, SystemTime::now());
+                    if used { busy.clone() } else { String::new() }
+                });
+                let start = folder.parent().unwrap();
+                let plan = plan_cleanup(start, cutoff(), Modules::Remove, avoid);
+                assert_eq!(removed(&plan), std::slice::from_ref(folder));
+                let before = du(folder);
+                let outcome = execute(&plan);
+                chmod(&folder.join("release/stuck"), 0o755);
+                // root can write to it
+                if folder.join("release/stuck/x").exists() {
+                    assert!(new.exists(), "{}: {used}", folder.display());
+                    assert_eq!(outcome.target_dirs.count, 0);
+                    let freed = before - (du(folder) - du(&new));
+                    let claimed = outcome.target_dirs.bytes;
+                    assert!(claimed <= freed, "{claimed} of {freed}");
+                }
+                fs::remove_dir_all(folder).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Someone puts another folder in the place of an entry, or of a folder above it, while it goes
+    #[test]
+    fn the_second_try_is_at_the_same_folder() {
+        for above in [false, true] {
+            let root = fs::canonicalize(scratch(&format!("second-{above}"))).unwrap();
+            let (folder, aside) = (put_told(&root), root.join("aside"));
+            let entry = folder.join("tmp");
+            put(&entry.join("stuck/x"), 9000, SystemTime::now());
+            chmod(&entry.join("stuck"), 0o555);
+            let dir = scan(&root).dirs.remove(0);
+            let (at, to, by) = (entry.clone(), folder.clone(), aside.clone());
+            let avoid = avoid_doing(move |_| {
+                if above {
+                    fs::rename(&to, &by).unwrap();
+                    link(&by, &to);
+                } else {
+                    fs::rename(&at, &by).unwrap();
+                }
+                put(&at.join("new"), 10, SystemTime::now());
+                String::new()
+            });
+            let said = remove_entry(&entry, &dir, &root, &avoid.uses);
+            // root can write to it
+            if aside.exists() {
+                assert!(said.is_err() && entry.join("new").exists(), "{above}");
+            }
+            for stuck in ["aside/stuck", "aside/tmp/stuck", "w/out/tmp/stuck"] {
+                if root.join(stuck).exists() {
+                    chmod(&root.join(stuck), 0o755);
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // The same of one told by its name: the question takes seconds, so it comes first
+    #[test]
+    fn the_second_try_is_at_the_same_named_folder() {
+        for (kind, name) in [
+            (Kind::Target, "target"),
+            (Kind::Next, ".next"),
+            (Kind::NodeModules, "node_modules"),
+        ] {
+            for above in [false, true] {
+                let root = fs::canonicalize(scratch(&format!("second-{name}-{above}"))).unwrap();
+                let (app, aside) = (root.join("w/app"), root.join("aside"));
+                let now = SystemTime::now();
+                put(&app.join("Cargo.toml"), 10, now);
+                put(&app.join("package.json"), 10, now);
+                let folder = app.join(name);
+                put(&folder.join("stuck/x"), 9000, now);
+                chmod(&folder.join("stuck"), 0o555);
+                let (from, new) = match above {
+                    true => (app.clone(), root.join("other").join(name).join("new")),
+                    false => (folder.clone(), folder.join("new")),
+                };
+                let (to, made, other) = (aside.clone(), new.clone(), root.join("other"));
+                // After the preview's question and the one before the removal
+                let avoid = avoid_doing(move |n| {
+                    if n == 3 {
+                        fs::rename(&from, &to).unwrap();
+                        put(&made, 10, SystemTime::now());
+                        if above {
+                            link(&other, &from);
+                        }
+                    }
+                    String::new()
+                });
+                let plan = plan_cleanup(&root.join("w"), cutoff(), Modules::Remove, avoid);
+                assert_eq!((plan.dirs.len(), plan.dirs[0].kind), (1, kind));
+                let outcome = execute(&plan);
+                // root can write to it
+                if aside.exists() {
+                    assert!(new.exists(), "{name} {above}");
+                    assert_eq!((outcome.skipped, outcome.removed_bytes()), (1, 0));
+                    let stuck = match above {
+                        true => aside.join(name).join("stuck"),
+                        false => aside.join("stuck"),
+                    };
+                    chmod(&stuck, 0o755);
+                }
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    // Moved away meanwhile, with nothing in its place: none of it is counted
+    #[test]
+    fn a_named_target_moved_before_the_second_try_is_not_counted() {
+        let root = fs::canonicalize(scratch("second-moved")).unwrap();
+        let (target, aside) = (root.join("app/target"), root.join("aside"));
+        put(&root.join("app/Cargo.toml"), 10, SystemTime::now());
+        put(&target.join("stuck/x"), 9000, SystemTime::now());
+        chmod(&target.join("stuck"), 0o555);
+        let (from, to) = (target.clone(), aside.clone());
+        let avoid = avoid_doing(move |n| {
+            if n == 3 {
+                fs::rename(&from, &to).unwrap();
+            }
+            String::new()
+        });
+        let plan = plan_cleanup(&root.join("app"), cutoff(), Modules::Remove, avoid);
+        let outcome = execute(&plan);
+        // root can write to it
+        if aside.exists() {
+            assert_eq!((outcome.skipped, outcome.removed_bytes()), (1, 0));
+            chmod(&aside.join("stuck"), 0o755);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Beside a target's own keypairs all goes, those of a build in it too, as far as it can
+    #[test]
+    fn beside_keypairs_the_second_try_takes_what_is_left() {
+        let root = fs::canonicalize(scratch("second-beside")).unwrap();
+        let target = root.join("app/target");
+        let now = SystemTime::now();
+        put(&root.join("app/Cargo.toml"), 10, now);
+        put(&target.join("deploy/p-keypair.json"), 200, now);
+        for name in ["a", "b", "c", "x", "y", "z"] {
+            put(
+                &target.join("tmp").join(name).join("deploy/q-keypair.json"),
+                200,
+                now,
+            );
+        }
+        put(&target.join("tmp/m/x"), 10, now);
+        chmod(&target.join("tmp/m"), 0o555);
+        let outcome = execute(&scan(&root.join("app")));
+        chmod(&target.join("tmp/m"), 0o755);
+        // root can write to it
+        if target.join("tmp/m/x").exists() {
+            assert_eq!(outcome.failures.len(), 1);
+            assert_eq!(
+                listing(&target),
+                ["deploy", "deploy/p-keypair.json", "tmp", "tmp/m", "tmp/m/x"]
+                    .map(|path| target.join(path))
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn beside_keypairs_only_what_is_in_the_planned_target_goes() {
+        let root = fs::canonicalize(scratch("beside-swapped")).unwrap();
+        let now = SystemTime::now();
+        put(&root.join("app/Cargo.toml"), 10, now);
+        let (target, aside) = (root.join("app/target"), root.join("aside"));
+        put(&target.join("debug/x"), 9000, now);
+        put(&target.join("deploy/p-keypair.json"), 200, now);
+        let plan = scan(&root.join("app"));
+        let contents = guards::beside_keypairs(&target).unwrap().unwrap();
+        fs::rename(&target, &aside).unwrap();
+        link(&aside, &target);
+        let mut outcome = Outcome::default();
+        remove_beside_keypairs(
+            &plan.dirs[0],
+            &root.join("app"),
+            &plan.avoid.uses,
+            &contents,
+            &mut outcome,
+        );
+        assert!(aside.join("debug/x").exists());
+        assert_eq!((outcome.failures.len(), outcome.target_dirs.count), (1, 0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_an_empty_folder_goes_at_the_end() {
+        let root = scratch("remove-empty");
+        let folder = root.join("a");
+        put(&folder.join("new"), 10, SystemTime::now());
+        assert!(remove_empty(&folder).is_err() && folder.join("new").exists());
+        assert!(remove_empty(&folder.join("new")).is_ok() && remove_empty(&folder).is_ok());
+        assert!(remove_empty(&folder).is_ok() && !folder.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folder_in_one_that_stays_shut_is_told_again() {
+        let root = fs::canonicalize(scratch("told-shut")).unwrap();
+        let folder = put_told(&root);
+        let shut = root.join("w");
+        chmod(&shut, 0o555);
+        let outcome = execute(&scan(&root));
+        chmod(&shut, 0o755);
+        // root can write to it
+        if folder.exists() {
+            assert_eq!((outcome.failures.len(), outcome.target_dirs.count), (1, 0));
+            assert_eq!(listing(&folder), [folder.join("CACHEDIR.TAG")]);
+            let tag = fs::read_to_string(folder.join("CACHEDIR.TAG")).unwrap();
+            assert_eq!(tag, CARGO_TAG);
+        }
+        // Cargo writes no tag into a folder that is there
+        for file in [".rustc_info.json", "debug/.cargo-lock"] {
+            put(&folder.join(file), 10, SystemTime::now());
+        }
+        if folder.join("CACHEDIR.TAG").exists() {
+            assert_eq!(removed(&scan(&root)), std::slice::from_ref(&folder));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_nobody_can_list_keeps_no_more_than_itself() {
+        let root = fs::canonicalize(scratch("told-unlisted")).unwrap();
+        let folder = put_told(&root);
+        let shut = folder.join("tmp/shut");
+        // Empty it goes too
+        fs::create_dir_all(&shut).unwrap();
+        chmod(&shut, 0o000);
+        let plan = scan(&root);
+        assert_eq!(removed(&plan), std::slice::from_ref(&folder));
+        assert_eq!(execute(&plan).target_dirs.count, 1);
+        assert!(!folder.exists());
+        // What is in it cannot go, and the next run finds it
+        put_told(&root);
+        let keypair = shut.join("deploy/a-keypair.json");
+        put(&keypair, 200, SystemTime::now());
+        chmod(&shut, 0o000);
+        let plan = scan(&root);
+        let outcome = execute(&plan);
+        // root can list it
+        if fs::read_dir(&shut).is_err() {
+            assert_eq!((outcome.failures.len(), outcome.target_dirs.count), (1, 0));
+            assert!(!folder.join("release").exists());
+            assert_eq!(removed(&scan(&root)), std::slice::from_ref(&folder));
+        }
+        chmod(&shut, 0o755);
+        assert!(keypair.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_keypair_linked_to_a_file_in_the_build_folder_keeps_it() {
+        let root = fs::canonicalize(scratch("told-linked")).unwrap();
+        let folder = put_told(&root);
+        let now = SystemTime::now();
+        let deploy = folder.join("deploy");
+        fs::create_dir_all(&deploy).unwrap();
+        let at = deploy.join("a-keypair.json");
+        put(&folder.join("release/keys/a"), 200, now);
+        link(&folder.join("release/keys"), &folder.join("release/cur"));
+        link(&folder, &root.join("way"));
+        for to in [
+            PathBuf::from("../release/./keys/a"),
+            // Through a link in the folder, and through one elsewhere
+            PathBuf::from("../release/cur/a"),
+            root.join("way/release/keys/a"),
+        ] {
+            link(&to, &at);
+            let plan = scan(&root);
+            assert!(plan.is_empty() && plan.warnings == 1, "{}", to.display());
+            fs::remove_file(&at).unwrap();
+            // One made after the scan
+            let plan = scan(&root);
+            link(&to, &at);
+            let outcome = execute(&plan);
+            assert_eq!((outcome.failures.len(), outcome.removed_bytes()), (1, 0));
+            assert_eq!(fs::read(&at).unwrap().len(), 200);
+            fs::remove_file(&at).unwrap();
+        }
+        // The link stays if its file is elsewhere, gone, or a keypair that stays too
+        put(&root.join("keys/a"), 200, now);
+        link(&root.join("keys/a"), &at);
+        link(Path::new("../release/gone"), &deploy.join("b-keypair.json"));
+        put(&deploy.join("c-keypair.json"), 200, now);
+        link(Path::new("c-keypair.json"), &deploy.join("d-keypair.json"));
+        let plan = scan(&root);
+        let kept = format!(
+            "Keep 4 Solana program keypair(s) in {}: no build makes the same one again",
+            deploy.display()
+        );
+        assert_eq!(plan.kept, [kept]);
+        assert_eq!(execute(&plan).target_dirs.count, 1);
+        assert_eq!(fs::read(&at).unwrap().len(), 200);
+        assert!(at.is_symlink() && deploy.join("b-keypair.json").is_symlink());
+        assert_eq!(fs::read(deploy.join("d-keypair.json")).unwrap().len(), 200);
+        assert!(!folder.join("release").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_is_left_of_a_build_folder_is_not_claimed() {
+        let root = fs::canonicalize(scratch("told-claims")).unwrap();
+        let folder = put_told(&root);
+        let now = SystemTime::now();
+        // Beside a keypair, which stays anyway, and with a second link to it
+        let keypair = folder.join("deploy/p-keypair.json");
+        put(&keypair, 9000, now);
+        let stuck = folder.join("debug/deps");
+        chmod(&stuck, 0o555);
+        let before = du(&folder);
+        let outcome = execute(&scan(&root));
+        chmod(&stuck, 0o755);
+        if stuck.join("x").exists() {
+            assert_eq!(counts(&outcome.target_dirs), (0, before - du(&folder)));
+        }
+        fs::hard_link(&keypair, root.join("saved")).unwrap();
+        let plan = scan(&root);
+        let before = du(&folder);
+        let outcome = execute(&plan);
+        let freed = before - du(&folder);
+        assert_eq!(counts(&outcome.target_dirs), (1, freed));
+        assert_eq!(plan.dirs[0].size, freed);
+        fs::remove_dir_all(&folder).unwrap();
+        // A file with a link in two of them, both used once the first entry went
+        put_told(&root);
+        let two = root.join("w/two");
+        put_cargo(&two);
+        put(&folder.join("release/big"), 900_000, now);
+        fs::hard_link(folder.join("release/big"), two.join("debug/big")).unwrap();
+        let entry = du(&folder.join("debug/b"));
+        let busy = format!("{}{}", cargo_in(70, &folder), cargo_in(71, &two));
+        let avoid = avoid_doing(move |n| if n < 4 { String::new() } else { busy.clone() });
+        let plan = plan_cleanup(&root, cutoff(), Modules::Remove, avoid);
+        let outcome = execute(&plan);
+        assert!(!folder.join("debug/b").exists() && folder.join("release/big").exists());
+        assert_eq!(
+            (outcome.in_use, counts(&outcome.target_dirs)),
+            (2, (0, entry))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_told_build_folder_partly_removed_is_found_again() {
+        let root = scratch("told-partial");
+        let folder = put_told(&root);
+        // Stopped in a folder no name tells: a platform's, a profile's, a profile's in a platform's
+        // and another build folder's
+        let now = SystemTime::now();
+        for (profile, tagged) in [
+            ("sbf/release", "sbf"),
+            ("zbench2", ""),
+            ("sbf/zbench2", "sbf"),
+            ("in/debug", "in"),
+        ] {
+            put(&folder.join(profile).join(".cargo-lock"), 0, now);
+            put(&folder.join(profile).join("a/x"), 9000, now);
+            put(&folder.join(profile).join("deps/x"), 9000, now);
+            put(&folder.join(profile).join("z/x"), 9000, now);
+            if !tagged.is_empty() {
+                fs::write(folder.join(tagged).join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+            }
+            let stuck = folder.join(profile).join("deps");
+            chmod(&stuck, 0o555);
+            let plan = scan(&root);
+            assert_eq!(removed(&plan), std::slice::from_ref(&folder), "{profile}");
+            let outcome = execute(&plan);
+            chmod(&stuck, 0o755);
+            if stuck.join("x").exists() {
+                assert_eq!((outcome.failures.len(), outcome.target_dirs.count), (1, 0));
+                assert!(!folder.join("debug/b").exists(), "{profile}");
+                let plan = scan(&root);
+                assert_eq!(removed(&plan), std::slice::from_ref(&folder), "{profile}");
+                assert_eq!(execute(&plan).target_dirs.count, 1, "{profile}");
+            }
+            assert!(!folder.exists(), "{profile}");
+            put_told(&root);
+        }
+        let stuck = folder.join("debug/deps");
+        chmod(&stuck, 0o555);
+        let plan = scan(&root);
+        let outcome = execute(&plan);
+        chmod(&stuck, 0o755);
+        if stuck.join("x").exists() {
+            // The rest went, Cargo's files are there, and the next run finds what is left
+            assert_eq!(outcome.failures.len(), 1);
+            assert!(
+                outcome.failures[0].contains("deps"),
+                "{:?}",
+                outcome.failures
+            );
+            let freed = plan.dirs[0].size - du(&folder);
+            assert_eq!(counts(&outcome.target_dirs), (0, freed));
+            assert!(freed > 0 && !folder.join("debug/b").exists());
+            let plan = scan(&root);
+            assert_eq!(removed(&plan), std::slice::from_ref(&folder));
+            assert_eq!(execute(&plan).target_dirs.count, 1);
+        }
+        assert!(!folder.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_tree_a_failed_test_left_is_cleared() {
         let dir = scratch("stale");
         // What a failed test can leave: folders without write permission, and on macOS a file
@@ -5200,5 +6984,8 @@ com.apple.TimeMachine.2026-10-31-150200.local
         assert!(USAGE.contains("it cleans only the git checkouts below it"));
         assert!(USAGE.contains("One stays while a program uses it"));
         assert!(USAGE.contains("target's deploy/*-keypair.json files"));
+        assert!(USAGE.contains("one of any name that Cargo made for its builds"));
+        assert!(USAGE.contains("There it removes Rust build directories only"));
+        assert!(USAGE.contains("The rest of those agents' folders it never scans"));
     }
 }
